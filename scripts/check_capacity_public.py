@@ -15,6 +15,7 @@ import shutil
 import subprocess
 import sys
 from datetime import UTC, datetime
+from decimal import Decimal
 from hashlib import sha256
 from pathlib import Path
 from typing import Any
@@ -26,6 +27,7 @@ DATA_REJECTION_CODES = frozenset({"candle_gap"})
 QUALIFICATION_CODES = frozenset(
     {
         "wide_spread",
+        "stale_quote",
         "signal_expired",
         "outside_entry_zone",
         "below_minimum_contracts",
@@ -44,6 +46,9 @@ _QUALIFICATION_REASONS = (
     re.compile(
         r"The first target does not cover estimated trading costs after contract rounding\."
     ),
+)
+_STALE_QUOTE_REASON = re.compile(
+    r"Quote age (?P<age>\d+\.\d)s exceeds (?P<maximum>\d+\.\d)s\."
 )
 
 
@@ -70,6 +75,35 @@ def _count(value: Any, expected: int) -> bool:
     return isinstance(value, int) and not isinstance(value, bool) and value == expected
 
 
+def _stale_quote_reason(reason: Any, request: dict[str, Any]) -> bool:
+    """Check explicit rejection evidence using the source's one-decimal format.
+
+    A displayed 30.0s can represent a true 30.04s observation. Its rounding
+    interval must admit an age strictly beyond the frozen limit; this does not
+    reconstruct the exact age of an excluded quote whose timestamp is absent.
+    """
+    match = _STALE_QUOTE_REASON.fullmatch(reason) if isinstance(reason, str) else None
+    if match is None:
+        return False
+    try:
+        maximum = _number(request.get("maximum_quote_age_seconds"))
+        _number(float(match["age"]))
+    except ValueError:
+        return False
+    return (
+        0 < maximum <= 300
+        and match["maximum"] == f"{maximum:.1f}"
+        and Decimal(match["age"]) + Decimal("0.05") > Decimal(str(maximum))
+    )
+
+
+def _qualification_reason(reason: Any, request: dict[str, Any]) -> bool:
+    return isinstance(reason, str) and (
+        any(pattern.fullmatch(reason) for pattern in _QUALIFICATION_REASONS)
+        or _stale_quote_reason(reason, request)
+    )
+
+
 def evaluate_benchmark(payload: Any, *, cli_exit_code: int) -> dict[str, Any]:
     """Validate four complete measurement envelopes; preserve rejection evidence."""
     result: dict[str, Any] = {
@@ -93,6 +127,7 @@ def evaluate_benchmark(payload: Any, *, cli_exit_code: int) -> dict[str, Any]:
         "scope": "public_benchmark_safe_handling_only",
         "capacity_note": "Four public scans do not establish deployment capacity, continuous quote coverage, or an operational soak.",
         "coverage_note": "Complete coverage requires every frozen market to produce an unblocked analyzed result in every trial; complete_analysis_coverage also counts safely blocked signal results.",
+        "stale_quote_note": "Stale-quote reasons round age and limit to one decimal place. The explicit rejection and rounding interval must be compatible with the frozen limit; excluded quotes do not provide exact-age proof.",
     }
 
     def fail(code, message, measurement=None, symbol=None):
@@ -284,12 +319,15 @@ def evaluate_benchmark(payload: Any, *, cli_exit_code: int) -> dict[str, Any]:
                             or not isinstance(reasons, list)
                             or not reasons
                             or any(
-                                not isinstance(reason, str)
-                                or not any(
-                                    pattern.fullmatch(reason)
-                                    for pattern in _QUALIFICATION_REASONS
-                                )
+                                not _qualification_reason(reason, request)
                                 for reason in reasons
+                            )
+                            or (
+                                code == "stale_quote"
+                                and not any(
+                                    _stale_quote_reason(reason, request)
+                                    for reason in reasons
+                                )
                             )
                         ):
                             fail(
@@ -349,15 +387,19 @@ def evaluate_benchmark(payload: Any, *, cli_exit_code: int) -> dict[str, Any]:
                     )
                 symbol = rejection.get("symbol")
                 seen.append(symbol)
+                reason, code = rejection.get("reason"), rejection.get("code")
+                allowed_reason = (
+                    code == "wide_spread"
+                    and isinstance(reason, str)
+                    and _QUALIFICATION_REASONS[0].fullmatch(reason) is not None
+                ) or (code == "stale_quote" and _stale_quote_reason(reason, request))
                 if (
-                    rejection.get("code") != "wide_spread"
-                    or not isinstance(rejection.get("reason"), str)
-                    or _QUALIFICATION_REASONS[0].fullmatch(rejection["reason"]) is None
+                    not allowed_reason
                     or rejection.get("actionable", False) is not False
                 ):
                     fail(
                         "unexpected_universe_rejection",
-                        "Only a recorded, nonactionable spread rejection is accepted for a frozen symbol.",
+                        "Only a recorded, nonactionable spread or threshold-consistent stale-quote rejection is accepted for a frozen symbol.",
                         index,
                         symbol,
                     )

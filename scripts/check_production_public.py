@@ -5,6 +5,7 @@ import argparse
 import json
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from uuid import uuid4
 
 from signal_bot.campaigns import ResearchCampaigns
 from signal_bot.config import RegimeBotConfig
@@ -14,6 +15,7 @@ from signal_bot.history import HistoryService
 from signal_bot.monitoring import ManagedMonitor, MonitorPolicy
 from signal_bot.operations import market_access, paper_account
 from signal_bot.paper_monitor import observe_paper_scan
+from signal_bot.replay import ReplayStore
 from signal_bot.runtime import RequestDeadline, RuntimeMetrics
 from signal_bot.scanner import MarketScanner, ScanRequest
 from signal_bot.service import CCXTMarketDataClient
@@ -49,6 +51,47 @@ class _BoundedHistoryClient:
         # HistoryClient uses (since, limit); the hardened client uses
         # (limit, since). Keywords avoid swapping a timestamp and row count.
         return self.client.fetch_ohlcv(symbol, timeframe=timeframe, since=since, limit=limit)
+
+
+def _pin_scan_replay(store, runs):
+    """Retain real evidence from this pilot, including its candle dependencies."""
+    archive = ReplayStore(store)
+    for run in runs:
+        for item in run.get("items", []):
+            snapshot_id = item.get("replay_id")
+            if item.get("status") != "analyzed" or not snapshot_id:
+                continue
+            snapshot = archive.get(snapshot_id)
+            with store._connection() as connection:
+                connection.execute(
+                    "INSERT OR IGNORE INTO replay_pins VALUES (?,?,?,?)",
+                    (snapshot_id, "public_integration_pilot", run["run_id"], datetime.now(UTC).isoformat()),
+                )
+            return {"snapshot_id": snapshot_id, "run_id": run["run_id"], "symbol": snapshot["candidate"]["symbol"]}
+    raise RuntimeError("Public pilot has no captured scan replay to verify after restoration.")
+
+
+def _verify_pilot_restore(maintenance, backup, *, output_dir, snapshot_id):
+    restore_to = (Path(output_dir) / "pilot-restores" / f"restored-{uuid4().hex}.sqlite3").resolve()
+    receipt = maintenance.verify_backup(backup["path"], restore_to=restore_to, verify_replays=True)
+    restored_path, source_path = receipt.get("restored_to"), receipt.get("path")
+    isolated = (
+        receipt.get("verified") is True and receipt.get("protected_records_match") is True
+        and isinstance(restored_path, str) and Path(restored_path).resolve() == restore_to
+        and restore_to.is_file() and restore_to != Path(backup["path"]).resolve()
+        and isinstance(source_path, str) and Path(source_path).resolve() == Path(backup["path"]).resolve()
+    )
+    replays = receipt.get("replays", {})
+    checked, results = replays.get("checked"), replays.get("results", [])
+    replayed = (
+        isolated and replays.get("requested") is True and replays.get("passed") is True
+        and type(checked) is int and checked >= 1 and replays.get("pinned_snapshots") == checked
+        and replays.get("remaining_unchecked") == 0 and len(results) == checked
+        and all(row.get("passed") is True for row in results)
+        and any(row.get("snapshot_id") == snapshot_id for row in results)
+    )
+    return ({**backup, "requested_restore_to": str(restore_to), "restore_verification": receipt},
+            {"isolated_restore_verified": isolated, "restored_scan_replay_verified": replayed})
 
 
 def main() -> int:
@@ -114,9 +157,13 @@ def main() -> int:
         output["checks"]["frozen_research_completed"] = bool(study["assets"]) and not study["live_ready"]
         maintenance = StorageMaintenance(store)
         output["maintenance"] = maintenance.run(max_batches=4)
+        output["pinned_scan_replay"] = _pin_scan_replay(store, runs)
         backup = maintenance.backup(reason="manual")
-        output["backup"] = {**backup, "restore_verification": maintenance.verify_backup(backup["path"], verify_replays=True)}
-        output["checks"]["isolated_restore_verified"] = output["backup"]["restore_verification"]["verified"]
+        output["backup"], restore_checks = _verify_pilot_restore(
+            maintenance, backup, output_dir=destination.parent,
+            snapshot_id=output["pinned_scan_replay"]["snapshot_id"],
+        )
+        output["checks"].update(restore_checks)
     except Exception as exc:
         output["error"] = f"{type(exc).__name__}: {exc}"
     output["completed_at"] = datetime.now(UTC).isoformat()

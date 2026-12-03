@@ -24,6 +24,7 @@ def check():
 
 def benchmark():
     symbols = [f"COIN{index}/USDT:USDT" for index in range(20)]
+    symbols[-1] = "FIGHT/USDT:USDT"
     measurements = []
     for cached in (False, False, True, True):
         request = {
@@ -35,6 +36,7 @@ def benchmark():
             "execution_timeframe": "15m",
             "context_timeframes": ["1h", "4h"],
             "scan_timeout_seconds": 180,
+            "maximum_quote_age_seconds": 30.0,
             "use_candle_cache": cached,
         }
         items = [
@@ -254,6 +256,100 @@ def test_data_gap_cannot_hide_a_different_exception_or_success_exit(check):
     assert not check.evaluate_benchmark(payload, cli_exit_code=2)[
         "technical_pipeline_passed"
     ]
+
+
+def stale_quote(payload, location, reason="Quote age 36.3s exceeds 30.0s."):
+    report = payload["measurements"][2]["result"]
+    if location == "item":
+        rejected = report["items"][-1]
+        rejected.update(
+            status="blocked", error_code="stale_quote", blocked_reasons=[reason]
+        )
+        report["blocked_markets"] = 1
+    else:
+        item = report["items"].pop()
+        rejected = {
+            "symbol": item["candidate"]["symbol"],
+            "code": "stale_quote",
+            "reason": reason,
+        }
+        report["rejections"].append(rejected)
+        report.update(requested_markets=19, analyzed_markets=19, rejected_markets=1)
+    return rejected
+
+
+@pytest.mark.parametrize("location", ["universe", "item"])
+def test_exact_public_stale_quote_case_is_a_safe_qualification_rejection(
+    check, location
+):
+    payload = benchmark()
+    stale_quote(payload, location)
+    before = deepcopy(payload)
+    result = check.evaluate_benchmark(payload, cli_exit_code=0)
+    assert result["technical_pipeline_passed"]
+    assert result["capacity_accepted"] is result["complete_coverage"] is False
+    assert result["qualification_rejections"][-1]["symbol"] == "FIGHT/USDT:USDT"
+    assert result["qualification_rejections"][-1]["code"] == "stale_quote"
+    assert payload == before
+
+
+@pytest.mark.parametrize("location", ["universe", "item"])
+@pytest.mark.parametrize(
+    "reason",
+    [
+        "Quote age 29.9s exceeds 30.0s.",
+        "Quote age 36.3s exceeds 25.0s.",
+        "Quote age 36.3s exceeds 45.0s.",
+        "Quote age NaNs exceeds 30.0s.",
+        "Quote age 36.3s exceeds 30s.",
+        "Quote age -1.0s exceeds 30.0s.",
+        "Spread 43.55 bps exceeds 25.00 bps.",
+        None,
+    ],
+)
+def test_stale_quote_code_cannot_hide_fresh_age_wrong_threshold_or_malformed_reason(
+    check, location, reason
+):
+    payload = benchmark()
+    stale_quote(payload, location, reason)
+    assert not check.evaluate_benchmark(payload, cli_exit_code=0)[
+        "technical_pipeline_passed"
+    ]
+
+
+@pytest.mark.parametrize("location", ["universe", "item"])
+@pytest.mark.parametrize(
+    "maximum,reason,accepted",
+    [
+        (30.0, "Quote age 30.0s exceeds 30.0s.", True),
+        (30.04, "Quote age 30.0s exceeds 30.0s.", True),
+        (30.06, "Quote age 30.0s exceeds 30.1s.", False),
+        (30.06, "Quote age 30.1s exceeds 30.0s.", False),
+    ],
+)
+def test_stale_reason_respects_source_rounding_without_claiming_exact_age(
+    check, location, maximum, reason, accepted
+):
+    payload = benchmark()
+    for measurement in payload["measurements"]:
+        measurement["request"]["maximum_quote_age_seconds"] = maximum
+    stale_quote(payload, location, reason)
+    result = check.evaluate_benchmark(payload, cli_exit_code=0)
+    assert result["technical_pipeline_passed"] is accepted
+    assert result["capacity_accepted"] is result["complete_coverage"] is False
+    assert "do not provide exact-age proof" in result["stale_quote_note"]
+
+
+@pytest.mark.parametrize("location", ["universe", "item"])
+def test_stale_quote_rejection_can_never_remain_actionable(check, location):
+    payload = benchmark()
+    rejected = stale_quote(payload, location)
+    rejected["actionable"] = True
+    if location == "item":
+        payload["measurements"][2]["result"]["actionable_markets"] = 1
+    result = check.evaluate_benchmark(payload, cli_exit_code=0)
+    assert not result["technical_pipeline_passed"]
+    assert result["capacity_accepted"] is result["complete_coverage"] is False
 
 
 def test_wrapper_runs_existing_cli_and_retains_exact_output_and_diagnostics(

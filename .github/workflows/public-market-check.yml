@@ -26,6 +26,16 @@ jobs:
         run: python scripts/check_scaling_public.py
       - name: Measure a fixed twenty-market workload
         run: python scripts/check_capacity_public.py
+      - name: Preserve capacity diagnostics before historical research
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: public-capacity-observations
+          path: |
+            artifacts/public-capacity.json
+            artifacts/public-capacity.stdout.txt
+            artifacts/public-capacity.stderr.txt
+          if-no-files-found: ignore
       - name: Verify managed monitoring, funding collection, frozen research and restore
         if: ${{ !cancelled() }}
         run: python scripts/check_production_public.py
@@ -40,4 +50,6 @@ jobs:
             artifacts/public-capacity.stdout.txt
             artifacts/public-capacity.stderr.txt
             artifacts/production-public.json
+            artifacts/production-public_maintenance/backups/manual/*.sqlite3
+            artifacts/production-public_maintenance/backups/manual/*.manifest.json
           if-no-files-found: ignore
