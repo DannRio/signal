@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import re
 import sqlite3
 import threading
 from collections.abc import Iterator
@@ -13,6 +14,7 @@ from typing import Any
 from uuid import uuid4
 
 from .models import MarketSignal, to_dict
+from .storage_metrics import epoch_ms, initialize_metrics, upsert_scan_metrics
 
 
 def _utc_now() -> datetime:
@@ -31,6 +33,25 @@ def _json_default(value: Any) -> Any:
 
 def _dump(value: Any) -> str:
     return json.dumps(value, default=_json_default, sort_keys=True, separators=(",", ":"))
+
+
+def sqlite_runtime_health(version: str | None = None) -> dict[str, Any]:
+    """Expose WAL-reset patch status without silently rejecting supported Python.
+
+    The fix is present in 3.51.3+, and in official 3.50.7/3.44.6 maintenance
+    branches. A version from a different, older branch is not assumed patched.
+    Distributors may backport fixes without changing the upstream version;
+    such a build needs independently verified provenance, not a guessed pass.
+    """
+    value = sqlite3.sqlite_version if version is None else version
+    match = re.fullmatch(r"(\d+)\.(\d+)\.(\d+)(?:\.(\d+))?", str(value))
+    parsed = tuple(int(item or 0) for item in match.groups()) if match else None
+    patched = bool(parsed and (parsed >= (3, 51, 3, 0) or
+                              parsed[:2] == (3, 50) and parsed[2] >= 7 or
+                              parsed[:2] == (3, 44) and parsed[2] >= 6))
+    return {"version": str(value), "status": "patched" if patched else "unpatched" if parsed else "unknown",
+            "wal_fix_available": patched, "recommended_version": "3.51.3 or newer; official 3.50.7/3.44.6 fixed branches also qualify",
+            "advisory_url": "https://sqlite.org/wal.html", "build_backport_verified": False}
 
 
 class SignalStore:
@@ -64,7 +85,9 @@ class SignalStore:
         connection.execute("PRAGMA busy_timeout = 30000")
         if self.path != ":memory:":
             connection.execute("PRAGMA journal_mode = WAL")
-            connection.execute("PRAGMA synchronous = NORMAL")
+            connection.execute("PRAGMA synchronous = FULL")
+        else:
+            connection.execute("PRAGMA synchronous = FULL")
         return connection
 
     @contextmanager
@@ -78,6 +101,27 @@ class SignalStore:
                 yield connection
             finally:
                 connection.close()
+
+    @contextmanager
+    def backup_connection(self) -> Iterator[sqlite3.Connection]:
+        """Independent live reader for online backup without holding the writer lock.
+
+        File-backed readers include the live WAL; ``immutable`` must never be
+        used here. SQLite releases its reader lock between backup page batches.
+        The embedded in-memory store necessarily uses its guarded connection.
+        """
+        if self.path == ":memory:":
+            with self._connection() as connection:
+                yield connection
+            return
+        connection = sqlite3.connect(Path(self.path).resolve().as_uri() + "?mode=ro", uri=True,
+                                     timeout=5.0, isolation_level=None, check_same_thread=False)
+        connection.row_factory = sqlite3.Row
+        connection.execute("PRAGMA busy_timeout=5000")
+        try:
+            yield connection
+        finally:
+            connection.close()
 
     def _initialize(self) -> None:
         statements = (
@@ -175,6 +219,13 @@ class SignalStore:
             try:
                 for statement in statements:
                     connection.execute(statement)
+                columns = {row["name"] for row in connection.execute("PRAGMA table_info(scans)")}
+                for name, kind in (("created_at_ms", "INTEGER"), ("payload_bytes", "INTEGER"), ("metrics_indexed", "INTEGER NOT NULL DEFAULT 0")):
+                    if name not in columns:
+                        connection.execute(f"ALTER TABLE scans ADD COLUMN {name} {kind}")
+                connection.execute("CREATE INDEX IF NOT EXISTS idx_scans_time ON scans(created_at DESC,run_id)")
+                connection.execute("CREATE INDEX IF NOT EXISTS idx_scans_created_ms ON scans(created_at_ms,run_id)")
+                initialize_metrics(connection)
                 connection.execute("COMMIT")
             except Exception:
                 connection.execute("ROLLBACK")
@@ -400,31 +451,42 @@ class SignalStore:
         result: dict[str, Any],
     ) -> str:
         run_id = uuid4().hex
+        timestamp = _utc_now().isoformat()
+        request_json, result_json = _dump(request), _dump(result)
+        payload_bytes = len(request_json.encode("utf-8")) + len(result_json.encode("utf-8"))
         with self._connection() as connection:
-            connection.execute(
-                """
-                INSERT INTO scans (
-                    run_id, created_at, exchange_id, market_type,
-                    request_json, result_json
-                ) VALUES (?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    run_id,
-                    _utc_now().isoformat(),
-                    exchange_id,
-                    market_type,
-                    _dump(request),
-                    _dump(result),
-                ),
-            )
+            connection.execute("BEGIN IMMEDIATE")
+            try:
+                connection.execute("""INSERT INTO scans (
+                    run_id,created_at,exchange_id,market_type,request_json,result_json,
+                    created_at_ms,payload_bytes,metrics_indexed) VALUES (?,?,?,?,?,?,?,?,1)""",
+                    (run_id, timestamp, exchange_id, market_type, request_json, result_json, epoch_ms(timestamp), payload_bytes))
+                upsert_scan_metrics(connection, run_id=run_id, created_at=timestamp, exchange_id=exchange_id,
+                                    market_type=market_type, request=request, result=result, payload_bytes=payload_bytes)
+                connection.execute("COMMIT")
+            except Exception:
+                connection.execute("ROLLBACK")
+                raise
         return run_id
 
     def update_scan_result(self, run_id: str, result: dict[str, Any]) -> None:
         """Attach measured persistence timing without changing original request identity."""
         with self._connection() as connection:
-            cursor = connection.execute("UPDATE scans SET result_json=? WHERE run_id=?", (_dump(result), run_id))
-            if cursor.rowcount != 1:
-                raise KeyError("Scan run does not exist.")
+            connection.execute("BEGIN IMMEDIATE")
+            try:
+                row = connection.execute("SELECT * FROM scans WHERE run_id=?", (run_id,)).fetchone()
+                if row is None:
+                    raise KeyError("Scan run does not exist.")
+                result_json = _dump(result)
+                payload_bytes = len(row["request_json"].encode("utf-8")) + len(result_json.encode("utf-8"))
+                connection.execute("UPDATE scans SET result_json=?,payload_bytes=?,created_at_ms=?,metrics_indexed=1 WHERE run_id=?",
+                                   (result_json, payload_bytes, epoch_ms(row["created_at"]), run_id))
+                upsert_scan_metrics(connection, run_id=run_id, created_at=row["created_at"], exchange_id=row["exchange_id"],
+                                    market_type=row["market_type"], request=json.loads(row["request_json"]), result=result, payload_bytes=payload_bytes)
+                connection.execute("COMMIT")
+            except Exception:
+                connection.execute("ROLLBACK")
+                raise
 
     def recent_scans(self, *, limit: int = 20) -> list[dict[str, Any]]:
         if limit <= 0 or limit > 500:

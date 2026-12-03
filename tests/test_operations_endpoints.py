@@ -374,7 +374,7 @@ def test_benchmark_freezes_auto_universe_before_one_uncached_and_one_cached_meas
     )
     monkeypatch.setattr(
         machine_cli,
-        "AlertDispatcher",
+        "AlertOutbox",
         lambda *args, **kwargs: pytest.fail(
             "A benchmark must not initialize notifications."
         ),
@@ -480,33 +480,26 @@ def test_paper_monitor_missing_outside_quote_retains_unresolved_risk_and_blocks_
 def test_monitor_cli_connects_paper_processing_without_sending_notifications(
     monkeypatch, capsys
 ):
-    report = SimpleNamespace(items=())
+    report = SimpleNamespace(items=(), to_dict=lambda: {"items": [], "status": "complete"})
     scanner = SimpleNamespace(scan=lambda request: report)
     tracker = SimpleNamespace(
+        account_id="fixture", positions=lambda **kwargs: [],
         mark_monitoring_gap=lambda **kwargs: pytest.fail(
             "Successful observation was marked missing."
         )
     )
     observed = []
 
-    def observe(actual_scanner, actual_tracker, actual_report):
+    def observe(actual_scanner, actual_tracker, actual_report, **kwargs):
+        assert kwargs["request"].symbols == (SYMBOL,)
         observed.append((actual_scanner, actual_tracker, actual_report))
         return {"summary": {"open_positions": 0}, "admissions": {}, "errors": []}
 
     monkeypatch.setattr(machine_cli, "MarketScanner", lambda *args, **kwargs: scanner)
-    monkeypatch.setattr(machine_cli, "PaperTracker", lambda *args, **kwargs: tracker)
+    monkeypatch.setattr(machine_cli, "paper_account", lambda *args, **kwargs: tracker)
     monkeypatch.setattr(machine_cli, "observe_paper_scan", observe)
     monkeypatch.setattr(machine_cli, "_print_scan", lambda value: None)
     monkeypatch.setattr(machine_cli, "_alert_sinks", lambda value: ())
-    monkeypatch.setattr(
-        machine_cli,
-        "AlertDispatcher",
-        lambda *args, **kwargs: SimpleNamespace(
-            dispatch=lambda *args, **kwargs: pytest.fail(
-                "This monitor fixture contains no actionable signal."
-            ),
-        ),
-    )
     assert (
         machine_cli.main(
             [
@@ -523,7 +516,10 @@ def test_monitor_cli_connects_paper_processing_without_sending_notifications(
         == 0
     )
     assert observed == [(scanner, tracker, report)]
-    assert "Paper:" in capsys.readouterr().out
+    status = json.loads(capsys.readouterr().out)
+    assert status["state"] == "stopped"
+    assert status["scan_count"] == 1
+    assert status["last_error"] is None
 
 
 def invalid_futures_evidence(kind):

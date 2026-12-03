@@ -1,5 +1,7 @@
 # Scanner measurements, replay, caching and paper outcomes (v2.2)
 
+**Historical release guide.** For the current v2.3 monitor, shared scale-out policy, backups and evidence workflow, see [PRODUCTION_READINESS.md](PRODUCTION_READINESS.md). Existing v2.2 paper accounts preserve their recorded full-target policy; new v2.3 accounts use the explicitly versioned shared policy.
+
 This release preserves the strategy thresholds. It changes data reuse, observability,
 reproducibility and research accounting. A functioning scanner or passing replay is
 not evidence of a profitable strategy.

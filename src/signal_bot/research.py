@@ -13,6 +13,7 @@ import pandas as pd
 from .backtest import RegimeBacktester
 from .config import RegimeBotConfig
 from .engine import RegimeSignalEngine
+from .evaluation import block_expectancy
 from .futures_research import (
     FuturesResearchError,
     FuturesResearchInputs,
@@ -183,6 +184,8 @@ class ResearchService:
             "by_side": _group_trades(trades, lambda trade: trade.side.value),
             "by_setup": _group_trades(trades, lambda trade: trade.setup_type.value),
             "by_exit_reason": _group_trades(trades, lambda trade: trade.exit_reason),
+            "by_entry_regime": _group_trades(trades, lambda trade: getattr(trade, "entry_regime", "unknown")),
+            "by_alignment_bucket": _group_trades(trades, lambda trade: _alignment_bucket(getattr(trade, "entry_confidence", None))),
             "drawdown_curve": _drawdown_curve(result),
         }
 
@@ -477,6 +480,7 @@ class ResearchService:
         oos: dict[str, Any] | None = None,
         cost_stress: list[dict[str, Any]] | None = None,
         monte_carlo: dict[str, Any] | None = None,
+        dependence: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         thresholds = self.thresholds
         checks: list[dict[str, Any]] = []
@@ -690,6 +694,83 @@ class ResearchService:
             lambda value: 0 <= value <= thresholds.maximum_monte_carlo_loss_probability,
             f"<= {thresholds.maximum_monte_carlo_loss_probability:.0%}",
         )
+        if dependence is not None:
+            # Full validation always supplies the held-out chronological trade
+            # bootstrap. Primitive callers can omit it only with an explicit
+            # legacy-screening label; an IID pass cannot replace these checks.
+            block = dependence if isinstance(dependence, Mapping) else {}
+            declared = block.get("block_lengths")
+            declared_valid = (
+                isinstance(declared, (list, tuple))
+                and len(declared) == 3
+                and all(isinstance(value, int) and not isinstance(value, bool) for value in declared)
+                and set(declared) == {5, 10, 20}
+            )
+            confidence = _finite_number(block.get("confidence"))
+            minimum = _finite_number(block.get("minimum_blocks"))
+            add(
+                "dependence_declared_method",
+                block.get("method") == "circular_moving_block_bootstrap"
+                and block.get("scope") == "untouched_test_if_not_used_for_selection"
+                and block.get("unit") == "chronological_trade"
+                and declared_valid and confidence == 0.95
+                and minimum is not None and minimum.is_integer() and minimum >= 20,
+                {"method": block.get("method"), "scope": block.get("scope"),
+                 "unit": block.get("unit"), "block_lengths": declared,
+                 "confidence": confidence, "minimum_blocks": minimum},
+                "Held-out chronological circular blocks 5/10/20, 95% intervals and at least 20 informative blocks each",
+                available=bool(block), evidence=True,
+            )
+            units = _finite_number(block.get("observed_units"))
+            count = _finite_number(block.get("outcome_count"))
+            nonempty = _finite_number(block.get("nonempty_units"))
+            test_section = (oos or {}).get("test", {})
+            test_result = test_section.get("result", {}) if isinstance(test_section, Mapping) else {}
+            test_count = _finite_number(test_result.get("trades")) if isinstance(test_result, Mapping) else None
+            coverage_valid = (units is not None and units.is_integer() and units > 0
+                              and count == nonempty == test_count == units)
+            add(
+                "dependence_test_coverage", coverage_valid,
+                {"observed_units": units, "outcome_count": count, "test_trades": test_count},
+                "Exactly one chronological outcome per held-out test trade, without omissions",
+                available=all(value is not None for value in (units, count, nonempty, test_count)), evidence=True,
+            )
+            simulations = _finite_number(block.get("simulations"))
+            raw_rows = block.get("results", [])
+            rows = raw_rows if isinstance(raw_rows, (list, tuple)) else []
+            rows_valid = (len(rows) == 3 and all(isinstance(row, Mapping) for row in rows)
+                          and sorted(_finite_number(row.get("block_length")) or -1 for row in rows) == [5, 10, 20])
+            add("dependence_result_coverage", rows_valid, len(rows),
+                "One result for each declared block length, with no duplicate or missing results",
+                available=bool(rows), evidence=True)
+            for length in (5, 10, 20):
+                matching = [row for row in rows if isinstance(row, Mapping)
+                            and _finite_number(row.get("block_length")) == length]
+                row = matching[0] if len(matching) == 1 else {}
+                available_blocks = _finite_number(row.get("available_blocks"))
+                enough = (coverage_valid and available_blocks is not None
+                          and available_blocks.is_integer() and available_blocks == int(units) // length
+                          and available_blocks >= max(20, minimum or 20))
+                add(f"dependence_{length}_minimum_blocks", enough, available_blocks,
+                    f">= {max(20, minimum or 20):g} informative chronological blocks of {length} trades",
+                    available=available_blocks is not None, evidence=True)
+                lower, median, upper = (_finite_number(row.get(key)) for key in ("lower_r", "median_r", "upper_r"))
+                valid_simulations = _finite_number(row.get("valid_simulations"))
+                probability = _finite_number(row.get("probability_nonpositive"))
+                interval_valid = (
+                    all(value is not None for value in (lower, median, upper))
+                    and lower <= median <= upper
+                    and simulations is not None and simulations.is_integer() and 100 <= simulations <= 10000
+                    and valid_simulations == simulations
+                    and probability is not None and 0 <= probability <= 1
+                )
+                add(f"dependence_{length}_valid_interval", interval_valid,
+                    {"lower_r": lower, "median_r": median, "upper_r": upper, "valid_simulations": valid_simulations},
+                    "Finite ordered 95% interval from every declared simulation",
+                    available=bool(row), evidence=True)
+                add(f"dependence_{length}_positive_lower_bound",
+                    interval_valid and lower > 0, lower, "> 0R at the lower 95% confidence bound",
+                    available=interval_valid)
         missing = [check["name"] for check in checks if not check["available"]]
         inadequate = [
             check["name"] for check in checks
@@ -708,6 +789,8 @@ class ResearchService:
         return {
             "status": status,
             "live_ready": False,
+            "dependence_evaluated": dependence is not None,
+            "screening_scope": "held_out_with_dependence" if dependence is not None else "legacy_without_dependence",
             "checks": checks,
             "passed": sum(1 for check in checks if check["passed"]),
             "failed": sum(1 for check in checks if check["available"] and not check["passed"]),
@@ -774,11 +857,16 @@ class ResearchService:
             simulations=monte_carlo_simulations,
             evidence_scope="test",
         )
+        dependence = block_expectancy(
+            [trade.r_multiple for trade in results["test"].trades_detail],
+            simulations=min(monte_carlo_simulations, 10000), scope="untouched_test_if_not_used_for_selection",
+        )
         return {
             "base": self.diagnostics(base),
             "oos": oos,
             "cost_stress": stress,
             "monte_carlo": monte,
+            "dependence": dependence,
             "data_quality": data_quality,
             "provenance": _research_provenance(
                 normalized, self.config, self.thresholds, options
@@ -788,6 +876,7 @@ class ResearchService:
                 oos=oos,
                 cost_stress=stress,
                 monte_carlo=monte,
+                dependence=dependence,
             ),
         }
 
@@ -1001,6 +1090,10 @@ def _finite_number(value: Any) -> float | None:
 def _json_finite(value: Any) -> Any:
     if isinstance(value, (float, np.floating)) and not math.isfinite(value):
         return None
+    if isinstance(value, Mapping):
+        return {key: _json_finite(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_json_finite(item) for item in value]
     return value
 
 
@@ -1010,6 +1103,15 @@ _RESEARCH_LIMITATIONS = [
     "IID trade bootstrap does not model serial dependence, regime shifts, or unseen tail events.",
     "A single-symbol study does not establish portfolio capacity, diversification, or live fill quality.",
 ]
+
+
+def _alignment_bucket(value: Any) -> str:
+    number = _finite_number(value)
+    if number is None:
+        return "unknown"
+    # Rule alignment is descriptive. These buckets are not win probabilities.
+    lower = min(90, max(0, int(number // 10) * 10))
+    return f"{lower}-{lower+10}% rule alignment"
 
 
 def _research_provenance(

@@ -179,3 +179,7 @@ summary { cursor: pointer; }
 button:disabled { opacity: .55; cursor: wait; }
 
 #scanRows td { vertical-align: top; }
+/* Diagnostic paths and source labels must remain readable on narrow screens. */
+.key-value strong, .journal-meta, #storageResult, #fundingResult, #campaignResult {
+  overflow-wrap: anywhere;
+}

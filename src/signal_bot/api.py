@@ -1,7 +1,11 @@
 from __future__ import annotations
 
 import argparse
+import math
 import os
+import threading
+import time
+from contextlib import asynccontextmanager
 from dataclasses import replace
 from hmac import compare_digest
 from importlib.resources import files
@@ -10,20 +14,38 @@ from typing import Any
 
 import pandas as pd
 
+from .alerts import JsonlAlertSink
+from .campaigns import ResearchCampaigns
 from .candle_cache import CandleCache
 from .config import RegimeBotConfig
 from .engine import RegimeSignalEngine
+from .evaluation import paper_evaluation
+from .futures_evidence import FundingEvidenceCollector, reconcile_funding_evidence
 from .futures_research import parse_futures_inputs
 from .history import HistoryRequest, HistoryService
 from .models import SignalAction, to_dict
+from .monitoring import (
+    ManagedMonitor,
+    MonitorAlreadyRunning,
+    MonitorPolicy,
+    MonitorState,
+)
 from .observability import summarize_scans
-from .paper import PaperPolicy, PaperTracker
+from .operations import MaintenanceWorker, market_access, paper_account
+from .outbox import AlertOutbox
+from .paper import PaperTracker
 from .paper_monitor import observe_paper_scan
 from .replay import ReplayStore
 from .research import ResearchService
 from .scanner import MarketScanner, ScanInProgressError, ScanRequest
-from .service import LiveMarketRequest, RegimeBotService, parse_timeframes
+from .service import (
+    CCXTMarketDataClient,
+    LiveMarketRequest,
+    RegimeBotService,
+    parse_timeframes,
+)
 from .storage import SignalStore
+from .storage_maintenance import StorageMaintenance
 from .venue import (
     DEFAULT_EXCHANGE_ID,
     DEFAULT_MARKET_TYPE,
@@ -56,7 +78,7 @@ def create_app(
             HTTPException,
             Query,
         )
-        from fastapi.responses import HTMLResponse, PlainTextResponse
+        from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse
     except ImportError as exc:  # pragma: no cover - packaging boundary.
         raise RuntimeError(
             'Install the web extra: python -m pip install -e ".[web]"'
@@ -73,11 +95,30 @@ def create_app(
     active_scanner = scanner or MarketScanner(engine, store=active_store)
     research = ResearchService(active_config)
     replays = ReplayStore(active_store)
+    maintenance = StorageMaintenance(active_store)
+    maintenance_worker = MaintenanceWorker(maintenance)
+    monitor_state = MonitorState(active_store)
+    outbox_reader = AlertOutbox(active_store)
+    campaigns = ResearchCampaigns(active_store)
+    sessions: dict[str, Any] = {}
+    session_lock = threading.Lock()
     configured_api_key = os.getenv("SIGNAL_API_KEY", "").strip()
+
+    @asynccontextmanager
+    async def lifespan(_app):
+        yield
+        monitor = sessions.get("monitor")
+        if monitor is not None:
+            monitor.stop()
+        worker = sessions.get("thread")
+        if worker is not None:
+            worker.join(timeout=2)
+        maintenance_worker.stop()
 
     app = FastAPI(
         title="KuCoin Futures Signal Machine",
-        version="2.2.0",
+        version="2.3.0",
+        lifespan=lifespan,
         description=(
             "KuCoin USDT-perpetual, signal-only market-regime analysis, "
             "scanning, historical research, and validation platform. Confidence is a "
@@ -98,6 +139,13 @@ def create_app(
         prefix="/v1",
         dependencies=[Depends(require_api_key)],
     )
+
+    async def require_market_access():
+        try:
+            with market_access(active_store):
+                yield
+        except MonitorAlreadyRunning as exc:
+            raise HTTPException(status_code=409, detail="The monitor or another public-data operation owns this venue. Use its saved results, or stop it before starting a separate market-data request.") from exc
 
     @app.get("/", response_class=HTMLResponse, include_in_schema=False)
     def dashboard() -> str:
@@ -125,11 +173,24 @@ def create_app(
         )
 
     @app.get("/health")
-    def health() -> dict[str, Any]:
+    def health():
+        try:
+            monitor = monitor_state.status()
+            storage_health = maintenance.status()
+            worker_health = maintenance_worker.status()
+        except Exception as exc:
+            return JSONResponse(status_code=503, content={"status": "degraded", "web_status": "online",
+                                "monitor_state": "unknown", "monitor_running": None,
+                                "code": "operational_state_unavailable", "message": f"{type(exc).__name__}: {exc}"})
+        worker_failed = bool(worker_health.get("local_error") or worker_health.get("read_error") or (worker_health.get("last_record") or {}).get("error"))
         return {
-            "status": "ok",
+            "status": "degraded" if storage_health["status"] == "degraded" or worker_failed or monitor["state"] in {"degraded", "stale"} else "ok",
+            "web_status": "online",
+            "monitor_state": monitor["state"], "monitor_running": monitor["running"],
+            "storage_warnings": storage_health["warnings"],
+            "maintenance": worker_health,
             "engine": "signal_bot",
-            "version": "2.2.0",
+            "version": "2.3.0",
             "minimum_bars": engine.config.minimum_bars,
             "database": active_store.path,
             "api_key_required": bool(configured_api_key),
@@ -139,7 +200,7 @@ def create_app(
             "settlement_currency": "USDT",
         }
 
-    @router.get("/live-signal")
+    @router.get("/live-signal", dependencies=[Depends(require_market_access)])
     def live_signal(
         symbol: str = Query(...),
         exchange: str = Query(DEFAULT_EXCHANGE_ID),
@@ -181,7 +242,7 @@ def create_app(
         except Exception as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
 
-    @router.post("/market-snapshot")
+    @router.post("/market-snapshot", dependencies=[Depends(require_market_access)])
     def market_snapshot(payload: dict[str, Any]) -> dict[str, Any]:
         try:
             request = _live_request(payload)
@@ -256,81 +317,30 @@ def create_app(
         except Exception as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
 
-    @router.post("/scan")
+    @router.post("/scan", dependencies=[Depends(require_market_access)])
     def scan(payload: dict[str, Any]) -> dict[str, Any]:
         try:
-            exchange_id, market_type = enforce_venue(
-                str(payload.get("exchange_id", DEFAULT_EXCHANGE_ID)),
-                str(payload.get("market_type", DEFAULT_MARKET_TYPE)),
-            )
-            symbols = normalize_symbols(_string_tuple(payload.get("symbols")))
-            contexts = _string_tuple(
-                payload.get("context_timeframes", ("1h", "4h"))
-            )
+            request = _scan_payload(payload)
             tracker = None
             if payload.get("track_paper") is True:
-                supplied_policy = payload.get("paper_policy", {})
-                if not isinstance(supplied_policy, dict):
+                supplied_policy = payload.get("paper_policy")
+                if supplied_policy is not None and not isinstance(supplied_policy, dict):
                     raise ValueError("paper_policy must be an object.")
-                policy_values = {"assumed_equity": float(payload.get("equity", 10_000.0)),
-                                 "fee_bps": active_config.risk.fee_bps, "slippage_bps": active_config.risk.slippage_bps,
-                                 "maximum_quote_age_seconds": float(payload.get("maximum_quote_age_seconds", 30.0)),
-                                 **supplied_policy}
-                policy = PaperPolicy(**policy_values)
-                if float(policy.assumed_equity) != float(payload.get("equity", 10_000.0)):
-                    raise ValueError("Paper assumed_equity must match the scan equity.")
-                if policy.observation_mode != "quotes":
-                    raise ValueError("Scanner paper tracking requires observation_mode='quotes'; closed-bar observations use the separate Python interface.")
-                tracker = PaperTracker(active_store, account_id=str(payload.get("paper_account", "default")), policy=policy)
-            report = active_scanner.scan(
-                ScanRequest(
-                    exchange_id=exchange_id,
-                    market_type=market_type,
-                    execution_timeframe=str(
-                        payload.get("execution_timeframe", "15m")
-                    ).lower(),
-                    context_timeframes=contexts,
-                    symbols=symbols,
-                    auto_universe=bool(payload.get("auto_universe", not symbols)),
-                    quote_currencies=normalize_quote_currencies(
-                        _string_tuple(
-                            payload.get(
-                                "quote_currencies", DEFAULT_QUOTE_CURRENCIES
-                            )
-                        )
-                    ),
-                    max_markets=int(payload.get("max_markets", 20)),
-                    minimum_quote_volume=float(
-                        payload.get("minimum_quote_volume", 1_000_000.0)
-                    ),
-                    maximum_spread_bps=_optional_float(
-                        payload, "maximum_spread_bps", default=25.0
-                    ),
-                    maximum_quote_age_seconds=float(payload.get("maximum_quote_age_seconds", 30.0)),
-                    maximum_staleness_bars=int(payload.get("maximum_staleness_bars", 1)),
-                    scan_timeout_seconds=float(payload.get("scan_timeout_seconds", 180.0)),
-                    use_candle_cache=payload.get("use_candle_cache", True),
-                    capture_replay=payload.get("capture_replay", True),
-                    limit=validate_kline_limit(
-                        payload.get("limit", KUCOIN_MAX_KLINE_LIMIT)
-                    ),
-                    equity=float(payload.get("equity", 10_000.0)),
-                    risk_percent=_optional_float(payload, "risk_percent"),
-                    maximum_notional_multiple=validate_notional_multiple(
-                        payload.get("maximum_notional_multiple")
-                    ),
-                )
-            )
+                tracker = paper_account(active_store, active_config,
+                                        account_id=str(payload.get("paper_account", "default")),
+                                        equity=request.equity, quote_age=request.maximum_quote_age_seconds,
+                                        overrides=supplied_policy)
+            report = active_scanner.scan(request)
             response = report.to_dict()
             if tracker is not None:
-                response["paper"] = observe_paper_scan(active_scanner, tracker, report)
+                response["paper"] = observe_paper_scan(active_scanner, tracker, report, request=request)
             return response
         except ScanInProgressError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
         except Exception as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
 
-    @router.post("/history/download")
+    @router.post("/history/download", dependencies=[Depends(require_market_access)])
     def download_history(payload: dict[str, Any]) -> dict[str, Any]:
         try:
             exchange_id, market_type = enforce_venue(
@@ -360,7 +370,7 @@ def create_app(
         except Exception as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
 
-    @router.post("/backtest/live")
+    @router.post("/backtest/live", dependencies=[Depends(require_market_access)])
     def backtest_live(payload: dict[str, Any]) -> dict[str, Any]:
         try:
             futures_inputs = parse_futures_inputs(payload.get("futures_inputs"))
@@ -402,7 +412,7 @@ def create_app(
         except Exception as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
 
-    @router.post("/research/validate")
+    @router.post("/research/validate", dependencies=[Depends(require_market_access)])
     def validate_strategy(payload: dict[str, Any]) -> dict[str, Any]:
         try:
             futures_inputs = parse_futures_inputs(payload.get("futures_inputs"))
@@ -443,6 +453,195 @@ def create_app(
                 "validation": validation,
             }
         except Exception as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    @router.get("/operations/status")
+    def operations_status():
+        try:
+            monitor, storage, worker = monitor_state.status(), maintenance.status(), maintenance_worker.status()
+            degraded = (monitor["state"] in {"degraded", "stale"} or storage["status"] == "degraded"
+                        or worker.get("local_error") or worker.get("read_error") or (worker.get("last_record") or {}).get("error"))
+            return {"status": "degraded" if degraded else "healthy", "monitor": monitor, "storage": storage,
+                    "maintenance": worker, "alerts": outbox_reader.status(), "execution_enabled": False}
+        except Exception as exc:
+            return JSONResponse(status_code=503, content={"status": "degraded", "code": "operational_state_unavailable",
+                                "message": f"{type(exc).__name__}: {exc}", "execution_enabled": False,
+                                "monitor": {"state": "unknown", "running": None},
+                                "storage": {"status": "degraded", "database": {}, "scans": {},
+                                            "warnings": ["Operational state could not be read."]},
+                                "maintenance": {"local_error": "Operational state unavailable."}, "alerts": {}})
+
+    @router.get("/monitor/status")
+    def monitor_status() -> dict[str, Any]:
+        try:
+            return {**monitor_state.status(), "startup_error": sessions.get("error")}
+        except Exception as exc:
+            raise HTTPException(status_code=503, detail=f"Monitor state unavailable: {type(exc).__name__}: {exc}") from exc
+
+    @router.get("/monitor/readiness")
+    def monitor_readiness(minimum_days: float = Query(7, gt=0, le=90), minimum_markets: int = Query(20, ge=1, le=200)) -> dict[str, Any]:
+        try:
+            return monitor_state.readiness(minimum_days=minimum_days, minimum_markets=minimum_markets,
+                                            lookback_days=max(30, math.ceil(minimum_days)))
+        except Exception as exc:
+            raise HTTPException(status_code=503, detail=f"Monitor readiness unavailable: {type(exc).__name__}: {exc}") from exc
+
+    @router.post("/monitor/start")
+    def monitor_start(payload: dict[str, Any]) -> dict[str, Any]:
+        with session_lock:
+            if (sessions.get("thread") and sessions["thread"].is_alive()) or monitor_state.venue_owner(DEFAULT_EXCHANGE_ID, DEFAULT_MARKET_TYPE):
+                raise HTTPException(status_code=409, detail="A monitor or market-data operation is already running.")
+            try:
+                request = _scan_payload(payload)
+                request.validate()
+                if request.limit < active_config.minimum_bars:
+                    raise ValueError("Candle limit is below the configured warm-up requirement.")
+                tracker = paper_account(active_store, active_config, account_id=str(payload.get("paper_account", "default")),
+                                        equity=request.equity, quote_age=request.maximum_quote_age_seconds,
+                                        overrides=payload.get("paper_policy")) if payload.get("track_paper", True) else None
+                policy = MonitorPolicy(scan_interval_seconds=float(payload.get("interval_seconds", 15)),
+                                       quote_interval_seconds=float(payload.get("quote_interval_seconds", 15)))
+                policy.validate()
+                if not 1 <= policy.scan_interval_seconds <= 300 or not 1 <= policy.quote_interval_seconds <= 300:
+                    raise ValueError("Monitor scan and quote intervals must be from 1 through 300 seconds.")
+                sinks = (JsonlAlertSink(Path(active_store.path).parent / "alerts" / "signals.jsonl"),)
+                monitor = ManagedMonitor(active_scanner, request, store=active_store, tracker=tracker,
+                                         outbox=AlertOutbox(active_store, sinks=sinks), policy=policy,
+                                         on_started=maintenance_worker.start,
+                                         observe_scan=lambda scanner, account, report: observe_paper_scan(
+                                             scanner, account, report, request=request,
+                                             allow_admissions=maintenance_worker.last_error is None))
+                sessions.update(monitor=monitor, error=None, error_code=None)
+
+                def run_monitor() -> None:
+                    try:
+                        monitor.run()
+                    except Exception as exc:
+                        sessions["error"] = f"{type(exc).__name__}: {exc}"
+                        sessions["error_code"] = getattr(exc, "code", None)
+                    finally:
+                        maintenance_worker.stop()
+
+                worker = threading.Thread(target=run_monitor, name="dashboard-managed-monitor", daemon=True)
+                sessions["thread"] = worker
+                worker.start()
+                # Return the recorded startup state, never an invented healthy state.
+                for _ in range(40):
+                    current = monitor_state.status()
+                    if current.get("owner") == monitor.lease.owner or sessions.get("error"):
+                        break
+                    time.sleep(.025)
+                if sessions.get("error"):
+                    if sessions.get("error_code") == "monitor_already_running":
+                        raise HTTPException(status_code=409, detail=sessions["error"])
+                    raise ValueError(sessions["error"])
+                return {"accepted": True, "monitor": monitor_state.status(), "alerts": "local JSONL journal", "execution_enabled": False}
+            except (ValueError, TypeError) as exc:
+                raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    @router.post("/monitor/stop")
+    def monitor_stop() -> dict[str, Any]:
+        return monitor_state.request_stop()
+
+    @router.get("/alerts/outbox")
+    def alert_outbox(limit: int = Query(100, ge=1, le=500)) -> dict[str, Any]:
+        return {"status": outbox_reader.status(), "items": outbox_reader.events(limit=limit)}
+
+    @router.get("/storage/status")
+    def storage_status() -> dict[str, Any]:
+        return maintenance.status()
+
+    @router.post("/storage/maintain")
+    def storage_maintain(payload: dict[str, Any]) -> dict[str, Any]:
+        try:
+            return maintenance.run(max_batches=payload.get("max_batches", 4))
+        except Exception as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    @router.post("/storage/backup")
+    def storage_backup(payload: dict[str, Any]) -> dict[str, Any]:
+        try:
+            result = maintenance.backup(reason=str(payload.get("reason", "manual")))
+            return {**result, "restore_verification": maintenance.verify_backup(result["path"], verify_replays=True)}
+        except Exception as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    @router.post("/research/funding/collect", dependencies=[Depends(require_market_access)])
+    def collect_funding(payload: dict[str, Any]) -> dict[str, Any]:
+        try:
+            return FundingEvidenceCollector(CCXTMarketDataClient(DEFAULT_EXCHANGE_ID, DEFAULT_MARKET_TYPE)).collect(
+                str(payload["symbol"]), payload["start"], payload["end"])
+        except (ValueError, KeyError, TypeError) as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    @router.post("/research/funding/reconcile")
+    def reconcile_funding(payload: dict[str, Any]) -> dict[str, Any]:
+        try:
+            return reconcile_funding_evidence(payload["rate_collection"], payload.get("marks"), payload.get("schedule"),
+                                               payload.get("contract_spec"), payload.get("contract_spec_source", ""),
+                                               payload.get("contract_spec_assumption", ""))
+        except (ValueError, KeyError, TypeError) as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    @router.get("/research/campaigns")
+    def research_campaigns(limit: int = Query(50, ge=1, le=500)) -> dict[str, Any]:
+        return {"items": campaigns.recent(limit=limit)}
+
+    @router.post("/research/campaigns/freeze")
+    def freeze_campaign(payload: dict[str, Any]) -> dict[str, Any]:
+        try:
+            return campaigns.freeze(payload, config=active_config)
+        except Exception as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    @router.get("/research/campaigns/{campaign_id}")
+    def campaign_detail(campaign_id: str) -> dict[str, Any]:
+        try:
+            return campaigns.get(campaign_id)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except Exception as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    @router.post("/research/campaigns/{campaign_id}/run")
+    def run_campaign(campaign_id: str) -> dict[str, Any]:
+        try:
+            return campaigns.run(campaign_id)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except MonitorAlreadyRunning as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except Exception as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    def existing_paper(account_id: str):
+        tracker = PaperTracker.open_existing(active_store, account_id=account_id)
+        if tracker is None:
+            raise HTTPException(status_code=404, detail="Paper account has not started.")
+        return tracker
+
+    @router.get("/paper/evaluation")
+    def evaluate_paper(account_id: str = "default", simulations: int = Query(2000, ge=100, le=10000)) -> dict[str, Any]:
+        return paper_evaluation(existing_paper(account_id), simulations=simulations)
+
+    @router.get("/paper/controls")
+    def paper_controls(account_id: str = "default") -> dict[str, Any]:
+        tracker = existing_paper(account_id)
+        return {"controls": tracker.controls(), "events": tracker.control_events()}
+
+    @router.post("/paper/resume")
+    def resume_paper(payload: dict[str, Any]) -> dict[str, Any]:
+        try:
+            return existing_paper(str(payload.get("account_id", "default"))).resume_admissions(reason=payload.get("reason", ""))
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    @router.post("/paper/reconcile")
+    def reconcile_paper(payload: dict[str, Any]) -> dict[str, Any]:
+        try:
+            return existing_paper(str(payload.get("account_id", "default"))).reconcile_position(
+                str(payload["position_id"]), observations=payload["observations"], source=payload["source"], reason=payload["reason"])
+        except (ValueError, KeyError, TypeError) as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
 
     @router.get("/paper/status")
@@ -548,6 +747,26 @@ def create_app(
 def _asset(name: str) -> str:
     resource = files("signal_bot").joinpath("web", name)
     return resource.read_text(encoding="utf-8")
+
+
+def _scan_payload(payload: dict[str, Any]) -> ScanRequest:
+    exchange, market = enforce_venue(str(payload.get("exchange_id", DEFAULT_EXCHANGE_ID)),
+                                     str(payload.get("market_type", DEFAULT_MARKET_TYPE)))
+    symbols = normalize_symbols(_string_tuple(payload.get("symbols")))
+    return ScanRequest(exchange_id=exchange, market_type=market,
+                       symbols=symbols, auto_universe=bool(payload.get("auto_universe", not symbols)),
+                       execution_timeframe=str(payload.get("execution_timeframe", "15m")).lower(),
+                       context_timeframes=_string_tuple(payload.get("context_timeframes", ("1h", "4h"))),
+                       quote_currencies=normalize_quote_currencies(_string_tuple(payload.get("quote_currencies", DEFAULT_QUOTE_CURRENCIES))),
+                       max_markets=int(payload.get("max_markets", 20)), minimum_quote_volume=float(payload.get("minimum_quote_volume", 1000000)),
+                       maximum_spread_bps=_optional_float(payload, "maximum_spread_bps", default=25),
+                       maximum_quote_age_seconds=float(payload.get("maximum_quote_age_seconds", 30)),
+                       maximum_staleness_bars=int(payload.get("maximum_staleness_bars", 1)),
+                       scan_timeout_seconds=float(payload.get("scan_timeout_seconds", 180)),
+                       use_candle_cache=payload.get("use_candle_cache", True), capture_replay=payload.get("capture_replay", True),
+                       limit=validate_kline_limit(payload.get("limit", KUCOIN_MAX_KLINE_LIMIT)),
+                       equity=float(payload.get("equity", 10000)), risk_percent=_optional_float(payload, "risk_percent"),
+                       maximum_notional_multiple=validate_notional_multiple(payload.get("maximum_notional_multiple")))
 
 
 def _live_request(payload: dict[str, Any]) -> LiveMarketRequest:

@@ -25,6 +25,7 @@ from .runtime import (
     current_operation,
     metrics_delta,
     operation_context,
+    priority_checkpoint,
 )
 from .validation import (
     DataValidationError,
@@ -120,6 +121,7 @@ class CCXTMarketDataClient:
             }
         )
         self.exchange.timeout = request_timeout_ms
+        self.request_timeout_ms = request_timeout_ms
         self.metrics_capabilities = {"http_requests": False, "rate_limit_wait": False}
         self._instrument_transport()
 
@@ -157,6 +159,7 @@ class CCXTMarketDataClient:
             if not getattr(throttle, "_signal_runtime_measured", False):
                 @wraps(throttle)
                 def measured_throttle(*args: Any, **kwargs: Any):
+                    priority_checkpoint()
                     deadline, metrics = current_operation()
                     _check_deadline(deadline, "rate limiter")
                     with metrics.measure("rate_limit_wait") if metrics is not None else nullcontext():
@@ -187,12 +190,14 @@ class CCXTMarketDataClient:
         timeout is reduced to the remaining budget and restored afterward.
         Deadline checks also cover successful calls and retry waits.
         """
+        priority_checkpoint()
         with self.operation_context(deadline=deadline, metrics=metrics):
             active_deadline, active_metrics = current_operation()
             active_metrics = active_metrics or RuntimeMetrics()
             original_timeout = self.exchange.timeout
             try:
                 for attempt in range(1, self.max_attempts + 1):
+                    priority_checkpoint()
                     if active_deadline is not None:
                         active_deadline.check("exchange request")
                         self.exchange.timeout = min(original_timeout, max(1, int(active_deadline.remaining() * 1000)))

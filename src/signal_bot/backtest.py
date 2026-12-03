@@ -16,7 +16,6 @@ from .futures_research import (
     FuturesResearchError,
     FuturesResearchInputs,
     closing_chunks,
-    contract_bounds,
     decimal_value,
     entry_contracts,
     parse_futures_inputs,
@@ -33,6 +32,14 @@ from .models import (
     PositionSide,
     SetupType,
     SignalAction,
+)
+from .trade_policy import (
+    TradePolicy,
+    TradeState,
+    fill_accounting,
+    is_opposite_regime,
+    on_bar,
+    targets_from_entry,
 )
 from .validation import prepare_ohlcv, timeframe_to_timedelta
 from .venue import normalize_symbol
@@ -79,6 +86,10 @@ class _Position:
     partial_exit_skips: list[dict] = field(default_factory=list)
     tp1_processed: bool = False
     tp2_processed: bool = False
+    entry_regime: str = "unknown"
+    entry_score: float | None = None
+    entry_confidence: float | None = None
+    exit_policy: TradePolicy | None = None
 
 
 class RegimeBacktester:
@@ -102,12 +113,15 @@ class RegimeBacktester:
         risk_percent: float | None = None,
         maximum_notional_multiple: float | None = None,
         futures_inputs: FuturesResearchInputs | Mapping | None = None,
+        exit_policy: TradePolicy | Mapping | None = None,
     ) -> BacktestResult:
         if starting_equity <= 0 or not math.isfinite(starting_equity):
             raise ValueError(
                 "starting_equity must be positive and finite."
             )
         futures = parse_futures_inputs(futures_inputs)
+        management = (TradePolicy.from_config(self.engine.config) if exit_policy is None
+                      else exit_policy if isinstance(exit_policy, TradePolicy) else TradePolicy.from_dict(exit_policy))
         if futures is not None and normalize_symbol(symbol) != futures.contract_spec.symbol:
             raise FuturesResearchError("futures_symbol_mismatch", "Funding/specification evidence belongs to a different contract symbol.")
         execution = execution_timeframe.strip().lower()
@@ -242,18 +256,14 @@ class RegimeBacktester:
                     )
                     if position is None:
                         unfilled_entry_attempts += 1
+                    else:
+                        position.exit_policy = management
+                        position.entry_regime = pending_entry.signal.regime.value
+                        position.entry_score = pending_entry.signal.score
+                        position.entry_confidence = pending_entry.signal.confidence
                 pending_entry = None
 
             if position is not None:
-                position.bars_held += 1
-                position.highest_high = max(
-                    position.highest_high,
-                    float(row["high"]),
-                )
-                position.lowest_low = min(
-                    position.lowest_low,
-                    float(row["low"]),
-                )
                 position, cash_equity, completed = (
                     self._manage_position(
                         position=position,
@@ -296,6 +306,7 @@ class RegimeBacktester:
                     position.side,
                     decision_signal.regime,
                     decision_signal.score,
+                    policy=management,
                 )
             elif (
                 position is None
@@ -363,6 +374,7 @@ class RegimeBacktester:
                 "funding_payments_applied": sum(len(trade.funding_payments) for trade in trades),
                 "unfilled_entry_attempts": unfilled_entry_attempts,
                 "intrabar_fill_timestamps": "bar_open_identifies_the_bar_not_exact_execution_time",
+                "exit_policy": management.to_dict(),
             },
         )
 
@@ -515,14 +527,10 @@ class RegimeBacktester:
         distance = entry - stop if long else stop - entry
         if stop <= 0 or distance <= 0:
             return None, equity
-        direction = Decimal(1) if long else Decimal(-1)
-        targets = [
-            round_step(entry + direction * decimal_value(value, "target R", positive=True) * distance,
-                       spec.tick_size, up=not long)
-            for value in (plan.reward_to_risk_1, plan.reward_to_risk_2, plan.reward_to_risk_3)
-        ]
-        if min(targets) <= 0 or not (stop < entry < targets[0] < targets[1] < targets[2] if long
-                else targets[2] < targets[1] < targets[0] < entry < stop):
+        try:
+            targets = targets_from_entry(side, entry, stop,
+                                         (plan.reward_to_risk_1, plan.reward_to_risk_2, plan.reward_to_risk_3), spec)
+        except ValueError:
             return None, equity
         stop_fill = rounded_fill(stop, side, is_entry=False, slippage_rate=slippage_rate, spec=spec)
         contracts, risk_per_unit = entry_contracts(
@@ -569,29 +577,6 @@ class RegimeBacktester:
             raise FuturesResearchError("unsupported_insolvency", "Funding/mark valuation exhausted modeled equity. Margin and liquidation mechanics are unavailable; this simulation cannot continue honestly.")
         return equity
 
-    @staticmethod
-    def _partial_exit_quantity(position: _Position, fraction: float, price: float, timestamp: datetime, reason: str) -> float | Decimal:
-        if position.contract_spec is None:
-            return min(position.remaining_quantity, position.original_quantity * fraction)
-        spec = position.contract_spec
-        if position.original_contracts is None or position.remaining_contracts is None:
-            raise FuturesResearchError("invalid_futures_position", "Exact contract counts are missing.")
-        contracts = min(position.remaining_contracts, round_step(
-            position.original_contracts * decimal_value(fraction, "partial exit fraction"),
-            spec.lot_size, up=False,
-        ))
-        remaining = position.remaining_contracts - contracts
-        minimum, _ = contract_bounds(spec, decimal_value(price, "partial fill price", positive=True))
-        try:
-            closing_chunks(spec, contracts, decimal_value(price, "partial fill price", positive=True))
-            if remaining and remaining < minimum:
-                raise FuturesResearchError("unplaceable_contract_exit", "Partial exit would leave a below-minimum position.")
-        except FuturesResearchError as exc:
-            position.partial_exit_skips.append({"bar_open": timestamp.isoformat(), "reason": reason, "code": exc.code,
-                                                "requested_contracts": str(contracts), "remaining_contracts": str(position.remaining_contracts)})
-            return Decimal(0)
-        return contracts * spec.contract_size
-
     def _manage_position(
         self,
         *,
@@ -603,170 +588,40 @@ class RegimeBacktester:
         slippage_rate: float,
         bar_close: datetime | None = None,
         close_funding: FundingSettlement | None = None,
-    ) -> tuple[
-        _Position | None,
-        float,
-        BacktestTrade | None,
-    ]:
-        high = float(row["high"])
-        low = float(row["low"])
-        long_side = position.side == PositionSide.LONG
-        stop_hit = (
-            low <= position.stop
-            if long_side
-            else high >= position.stop
+    ) -> tuple[_Position | None, float, BacktestTrade | None]:
+        policy = position.exit_policy or TradePolicy.from_config(self.engine.config)
+        spec = position.contract_spec
+        original = (position.original_contracts * spec.contract_size if spec is not None
+                    and position.original_contracts is not None else Decimal(str(position.original_quantity)))
+        remaining = (position.remaining_contracts * spec.contract_size if spec is not None
+                     and position.remaining_contracts is not None else Decimal(str(position.remaining_quantity)))
+        state = TradeState(
+            side=position.side.value, entry=Decimal(str(position.entry_price)), stop=Decimal(str(position.stop)),
+            targets=tuple(Decimal(str(value)) for value in (position.target1, position.target2, position.target3)),
+            original_quantity=original, remaining_quantity=remaining,
+            highest_high=Decimal(str(position.highest_high if math.isfinite(position.highest_high) else position.entry_price)),
+            lowest_low=Decimal(str(position.lowest_low if math.isfinite(position.lowest_low) else position.entry_price)),
+            bars_held=position.bars_held, tp1_filled=position.tp1_filled, tp2_filled=position.tp2_filled,
+            tp1_processed=position.tp1_processed, tp2_processed=position.tp2_processed,
         )
-
-        # Conservative treatment of ambiguous intrabar paths. A gap
-        # through the stop fills from the opening price rather than the
-        # unavailable stop level.
-        if stop_hit:
-            raw_stop_fill = position.stop
-            if long_side and float(row["open"]) < position.stop:
-                raw_stop_fill = float(row["open"])
-            elif (
-                not long_side
-                and float(row["open"]) > position.stop
-            ):
-                raw_stop_fill = float(row["open"])
-            fill = self._slipped_price(
-                raw_stop_fill,
-                position.side,
-                is_entry=False,
-                slippage_rate=slippage_rate,
-                contract_spec=position.contract_spec,
-            )
-            equity = self._close_quantity(
-                position,
-                position.remaining_quantity,
-                fill,
-                fee_rate,
-                equity,
-                (
-                    "stop_loss"
-                    if not position.tp1_filled
-                    else "trailing_or_break_even_stop"
-                ),
-                timestamp=timestamp,
-            )
-            return (
-                None,
-                equity,
-                self._finalize_trade(position, timestamp),
-            )
-
-        target1_hit = (
-            high >= position.target1
-            if long_side
-            else low <= position.target1
-        )
-        target2_hit = (
-            high >= position.target2
-            if long_side
-            else low <= position.target2
-        )
-        target3_hit = (
-            high >= position.target3
-            if long_side
-            else low <= position.target3
-        )
-        risk = self.engine.config.risk
-
-        if target1_hit and not position.tp1_filled and not position.tp1_processed:
-            fill = self._slipped_price(
-                position.target1, position.side, is_entry=False,
-                slippage_rate=slippage_rate, contract_spec=position.contract_spec,
-            )
-            quantity = self._partial_exit_quantity(position, risk.take_profit_1_fraction, fill, timestamp, "take_profit_1")
-            if quantity > 0:
-                equity = self._close_quantity(position, quantity, fill, fee_rate, equity, "take_profit_1", timestamp=timestamp)
-                position.tp1_filled = True
-                position.stop = position.entry_price
-            position.tp1_processed = True
-
-        if target2_hit and not position.tp2_filled and not position.tp2_processed and position.remaining_quantity > 0:
-            fill = self._slipped_price(
-                position.target2, position.side, is_entry=False,
-                slippage_rate=slippage_rate, contract_spec=position.contract_spec,
-            )
-            quantity = self._partial_exit_quantity(position, risk.take_profit_2_fraction, fill, timestamp, "take_profit_2")
-            if quantity > 0:
-                equity = self._close_quantity(position, quantity, fill, fee_rate, equity, "take_profit_2", timestamp=timestamp)
-                position.tp2_filled = True
-            position.tp2_processed = True
-
-        if target3_hit and position.remaining_quantity > 0:
-            fill = self._slipped_price(
-                position.target3,
-                position.side,
-                is_entry=False,
-                slippage_rate=slippage_rate,
-                contract_spec=position.contract_spec,
-            )
-            equity = self._close_quantity(
-                position,
-                position.remaining_quantity,
-                fill,
-                fee_rate,
-                equity,
-                "take_profit_3",
-                timestamp=timestamp,
-            )
-            return (
-                None,
-                equity,
-                self._finalize_trade(position, timestamp),
-            )
-
-        if (
-            position.bars_held >= risk.max_holding_bars
-            and position.remaining_quantity > 0
-        ):
-            if close_funding is not None:
+        step = on_bar(state, policy, open=row["open"], high=row["high"], low=row["low"], close=row["close"],
+                      atr=row.get("atr"), fee_rate=fee_rate, slippage_rate=slippage_rate, spec=spec)
+        for name in ("bars_held", "tp1_filled", "tp2_filled", "tp1_processed", "tp2_processed"):
+            setattr(position, name, getattr(step.state, name))
+        position.stop = float(step.state.stop)
+        position.highest_high, position.lowest_low = float(step.state.highest_high), float(step.state.lowest_low)
+        position.partial_exit_skips.extend({"bar_open": timestamp.isoformat(), **skip} for skip in step.skipped)
+        final_time = timestamp
+        settled_at_close = False
+        for fill in step.fills:
+            if fill.at_close and close_funding is not None and not settled_at_close:
                 equity = self._apply_funding(position, close_funding, equity)
-            fill = self._slipped_price(
-                float(row["close"]),
-                position.side,
-                is_entry=False,
-                slippage_rate=slippage_rate,
-                contract_spec=position.contract_spec,
-            )
-            equity = self._close_quantity(
-                position,
-                position.remaining_quantity,
-                fill,
-                fee_rate,
-                equity,
-                "time_stop",
-                timestamp=bar_close if position.contract_spec is not None and bar_close is not None else timestamp,
-            )
-            return (
-                None,
-                equity,
-                self._finalize_trade(position, bar_close if position.contract_spec is not None and bar_close is not None else timestamp),
-            )
-
-        # Update a trailing stop only after the candle closes; it becomes
-        # active on the next candle and cannot use an unknown intrabar path.
-        if position.tp2_filled and position.remaining_quantity > 0:
-            atr_value = float(row["atr"])
-            if long_side:
-                position.stop = max(
-                    position.stop,
-                    position.highest_high
-                    - risk.trailing_atr_multiple * atr_value,
-                )
-            else:
-                position.stop = min(
-                    position.stop,
-                    position.lowest_low
-                    + risk.trailing_atr_multiple * atr_value,
-                )
-
-            if position.contract_spec is not None:
-                position.stop = float(round_step(decimal_value(position.stop, "trailing stop", positive=True),
-                                                 position.contract_spec.tick_size, up=not long_side))
-
+                settled_at_close = True
+            final_time = bar_close if fill.at_close and spec is not None and bar_close is not None else timestamp
+            equity = self._close_quantity(position, fill.quantity, float(fill.price), fee_rate, equity,
+                                          fill.reason, timestamp=final_time)
+        if step.state.remaining_quantity <= 0:
+            return None, equity, self._finalize_trade(position, final_time)
         return position, equity, None
 
     @staticmethod
@@ -818,11 +673,9 @@ class RegimeBacktester:
             )
             contracts = min(contracts, position.remaining_contracts)
             chunks = closing_chunks(spec, contracts, price)
-            direction = Decimal(1) if position.side == PositionSide.LONG else Decimal(-1)
             for chunk in chunks:
                 base_quantity = chunk * spec.contract_size
-                gross = direction * (price - Decimal(str(position.entry_price))) * base_quantity
-                closing_fee = price * base_quantity * Decimal(str(fee_rate))
+                gross, closing_fee = fill_accounting(position.side, position.entry_price, price, base_quantity, fee_rate)
                 position.gross_pnl += float(gross)
                 position.accumulated_fees += float(closing_fee)
                 position.closed_value_sum += float(price * base_quantity)
@@ -843,11 +696,8 @@ class RegimeBacktester:
         quantity = min(float(quantity), position.remaining_quantity)
         if quantity <= 0:
             return equity
-        if position.side == PositionSide.LONG:
-            gross = (exit_price - position.entry_price) * quantity
-        else:
-            gross = (position.entry_price - exit_price) * quantity
-        closing_fee = exit_price * quantity * fee_rate
+        gross_value, closing_fee_value = fill_accounting(position.side, position.entry_price, exit_price, quantity, fee_rate)
+        gross, closing_fee = float(gross_value), float(closing_fee_value)
         position.gross_pnl += gross
         position.accumulated_fees += closing_fee
         position.closed_value_sum += exit_price * quantity
@@ -874,25 +724,10 @@ class RegimeBacktester:
         side: PositionSide,
         regime: MarketRegime,
         score: float,
+        *,
+        policy: TradePolicy | None = None,
     ) -> bool:
-        thresholds = self.engine.config.signals
-        if side == PositionSide.LONG:
-            return (
-                regime
-                in {
-                    MarketRegime.BEARISH,
-                    MarketRegime.STRONG_BEARISH,
-                }
-                or score <= thresholds.bearish_score
-            )
-        return (
-            regime
-            in {
-                MarketRegime.BULLISH,
-                MarketRegime.STRONG_BULLISH,
-            }
-            or score >= thresholds.bullish_score
-        )
+        return is_opposite_regime(side, regime, score, policy or TradePolicy.from_config(self.engine.config))
 
     @staticmethod
     def _finalize_trade(
@@ -934,6 +769,10 @@ class RegimeBacktester:
             entry_contracts=float(position.original_contracts) if position.original_contracts is not None else None,
             exit_fills=tuple(position.exit_fills),
             partial_exit_skips=tuple(position.partial_exit_skips),
+            entry_regime=position.entry_regime,
+            entry_score=position.entry_score,
+            entry_confidence=position.entry_confidence,
+            exit_policy_version=(position.exit_policy.version if position.exit_policy is not None else "scale_out_v1"),
         )
 
     @staticmethod

@@ -1,7 +1,7 @@
 "use strict";
 
 const $ = (id) => document.getElementById(id);
-const state = { lastSnapshot: null, lastScanReport: null, lastEquityCurve: null, autoTimer: null, chartFrame: null };
+const state = { lastSnapshot: null, lastScanReport: null, lastEquityCurve: null, autoTimer: null, chartFrame: null, monitorRunning: false };
 
 function escapeHtml(value) {
   return String(value ?? "")
@@ -47,8 +47,8 @@ function actionClass(action) { return `action-${String(action || "").toLowerCase
 async function checkHealth() {
   try {
     const health = await fetch("/health").then((r) => r.json());
-    $("healthBadge").textContent = `Online · v${health.version}`;
-    $("healthBadge").className = "badge good";
+    $("healthBadge").textContent = `Web online · monitor ${health.monitor_state || "unknown"} · v${health.version}`;
+    $("healthBadge").className = health.status === "ok" ? "badge good" : "badge bad";
   } catch {
     $("healthBadge").textContent = "Service unavailable";
     $("healthBadge").className = "badge bad";
@@ -297,6 +297,132 @@ async function refreshJournal() {
     $("replayJournal").innerHTML = snapshots.items.map((item) => `<div class="journal-item"><strong>${escapeHtml(item.symbol)} · ${escapeHtml(item.action)}</strong><div class="journal-meta">${new Date(item.captured_at).toLocaleString()}</div><button type="button" data-replay="${escapeHtml(item.snapshot_id)}">Verify replay</button><button type="button" data-export-replay="${escapeHtml(item.snapshot_id)}">Export inputs</button><span class="replay-result muted"></span></div>`).join("") || '<p class="muted">Run a scan to capture complete input evidence.</p>';
     $("workloadMetrics").innerHTML = measured.groups.map((group) => `<div class="journal-item"><strong>${number(group.workload.symbols.length, 0)} markets · ${escapeHtml(group.cache_state.replaceAll("_", " "))}</strong><div class="journal-meta">${number(group.runs, 0)} runs · median ${number(group.duration_seconds.p50, 3)}s · 95th percentile ${number(group.duration_seconds.p95, 3)}s · coverage ${number(group.coverage_percent, 1)}%</div></div>`).join("") || '<p class="muted">No scan measurements yet.</p>';
   } catch (error) { showError("journalError", error); }
+  refreshCampaigns();
+}
+
+function detailRows(rows) {
+  return rows.map(([label, value]) => `<div><span>${escapeHtml(label)}</span><strong>${escapeHtml(value ?? "—")}</strong></div>`).join("");
+}
+function bytes(value) { return value == null ? "—" : `${number(value / 1024 ** 2, 1)} MiB`; }
+function timestamp(value) { return value ? new Date(value).toLocaleString() : "No record"; }
+function downloadJSON(value, filename) {
+  const url = URL.createObjectURL(new Blob([JSON.stringify(value, null, 2)], { type: "application/json" }));
+  const link = document.createElement("a"); link.href = url; link.download = filename; link.click();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+async function selectedJSON(id) {
+  const file = $(id).files[0];
+  if (!file) throw new Error("Select the JSON evidence or specification file first.");
+  if (file.size > 20 * 1024 ** 2) throw new Error("This dashboard upload is limited to 20 MiB; use the CLI for larger local evidence.");
+  return JSON.parse(await file.text());
+}
+
+async function refreshOperations() {
+  clearError("operationsError");
+  try {
+    const result = await api("/v1/operations/status");
+    const monitor = result.monitor, storage = result.storage, counts = result.alerts.counts || {};
+    state.monitorRunning = !!monitor.running;
+    $("operationsMetrics").innerHTML = [["Monitor", monitor.state], ["Storage", storage.status], ["Pending alerts", result.alerts.pending], ["Backup", storage.backup_due ? "Due" : "Current"]].map(([label, value]) => `<article class="metric-card"><span>${escapeHtml(label)}</span><strong>${escapeHtml(value)}</strong></article>`).join("");
+    $("monitorStatus").textContent = monitor.running ? `Monitor ${monitor.state}. Last heartbeat ${timestamp(monitor.heartbeat_at)}.` : `Monitor ${monitor.state}. The web dashboard can remain online while monitoring is stopped.`;
+    $("monitorDetails").innerHTML = detailRows([["Last successful scan", timestamp(monitor.last_success_at)], ["Last verified quote", timestamp(monitor.last_quote_at)], ["Completed scans", number(monitor.scan_count || 0, 0)], ["Latest problem", monitor.last_error || "None recorded"]]);
+    $("startMonitorButton").disabled = !!monitor.running;
+    $("stopMonitorButton").disabled = !monitor.running;
+    $("storageStatus").textContent = `${bytes(storage.database.physical_bytes)} database and WAL · ${number(storage.scans.count, 0)} retained reports · ${bytes(storage.database.free_space_bytes)} free. ${storage.scans.retention_backlog ? "Retention work remains pending." : "Retention is within the configured limits."}`;
+    $("storageDetails").innerHTML = detailRows([["Latest backup", timestamp(storage.last_successful_backup?.created_at)], ["Isolated restore verified", timestamp(storage.last_verified_restore?.verified_at)], ["Oldest retained scan", timestamp(storage.scans.oldest_retained_at)], ["Database durability", `${storage.database.journal_mode} / ${storage.database.synchronous}`], ["SQLite runtime", storage.runtime.version], ["Maintenance problem", result.maintenance.local_error || result.maintenance.last_record?.error || "None recorded"]]);
+    $("storageWarnings").innerHTML = storage.warnings.map((warning) => `<div class="message error">${escapeHtml(warning.message)}</div>`).join("");
+    $("outboxStatus").innerHTML = Object.entries(counts).map(([status, count]) => `<div class="journal-item"><strong>${escapeHtml(status)}: ${number(count, 0)}</strong></div>`).join("") || '<p class="muted">No alert delivery records yet.</p>';
+    checkHealth();
+  } catch (error) { showError("operationsError", error); }
+}
+
+async function operationAction(action) {
+  clearError("operationsError");
+  const buttonId = {start: "startMonitorButton", stop: "stopMonitorButton", maintain: "maintainStorageButton", backup: "backupStorageButton"}[action];
+  $(buttonId).disabled = true;
+  try {
+    if (action === "start") await api("/v1/monitor/start", { method: "POST", body: JSON.stringify(scannerPayload()) });
+    if (action === "stop") await api("/v1/monitor/stop", { method: "POST" });
+    if (action === "maintain") {
+      const result = await api("/v1/storage/maintain", { method: "POST", body: JSON.stringify({ max_batches: 4 }) });
+      $("storageResult").textContent = `Archived and pruned ${number(result.pruned_reports, 0)} reports. ${result.status.scans.retention_backlog ? "More bounded batches are needed." : "Current retention limits are satisfied."}`;
+    }
+    if (action === "backup") {
+      $("storageResult").textContent = "Creating an online backup and verifying an isolated restore…";
+      const result = await api("/v1/storage/backup", { method: "POST", body: JSON.stringify({ reason: "manual" }) });
+      $("storageResult").textContent = result.restore_verification.verified ? `Backup verified: ${result.path}` : "Restore verification did not pass. Review the recorded evidence.";
+    }
+    await refreshOperations();
+  } catch (error) { showError("operationsError", error); }
+  finally { $(buttonId).disabled = action === "start" ? state.monitorRunning : action === "stop" ? !state.monitorRunning : false; }
+}
+
+async function assessReadiness() {
+  clearError("operationsError"); $("assessReadinessButton").disabled = true;
+  try {
+    const markets = $("scanMode").value === "explicit" ? Math.max(1, new Set($("scanSymbols").value.split(",").map(value => value.trim()).filter(Boolean)).size) : Number($("scanMax").value);
+    const result = await api(`/v1/monitor/readiness?minimum_days=7&minimum_markets=${encodeURIComponent(markets)}`);
+    $("readinessStatus").textContent = `${result.status.toUpperCase()} · ${number(result.actuals.healthy_recorded_days, 2)} healthy recorded days · ${number(result.actuals.minute_coverage_percent, 1)}% minute coverage. This evaluates the recorded workload; profitability remains a separate research question.`;
+    $("readinessChecks").innerHTML = Object.entries(result.checks).map(([name, passed]) => `<div class="journal-item"><strong>${passed ? "Observed" : "Unproven / failed"}</strong> · ${escapeHtml(name.replaceAll("_", " "))}</div>`).join("");
+  } catch (error) { showError("operationsError", error); }
+  finally { $("assessReadinessButton").disabled = false; }
+}
+
+async function evaluatePaper() {
+  clearError("paperError");
+  try {
+    const account = encodeURIComponent($("paperAccount").value.trim() || "default");
+    const [result, controls] = await Promise.all([api(`/v1/paper/evaluation?account_id=${account}`), api(`/v1/paper/controls?account_id=${account}`)]);
+    $("paperEvidence").textContent = `${number(result.closed_outcomes, 0)} closed outcomes · ${result.dependence.status.replaceAll("_", " ")} · ${result.mixed_policy_results ? "Mixed policies: evaluate separately." : "One observed policy."} Admissions ${controls.controls.paused ? "paused: " + controls.controls.reason : "not paused by loss controls"}. Funding remains incomplete.`;
+    $("paperGroups").innerHTML = Object.entries(result.by_symbol).map(([symbol, row]) => `<div class="journal-item"><strong>${escapeHtml(symbol)} · ${number(row.trades, 0)} outcomes</strong><div class="journal-meta">${number(row.net_pnl, 2)} USDT before funding · ${number(row.expectancy_r, 3)}R average</div></div>`).join("");
+  } catch (error) { showError("paperError", error); }
+}
+
+async function paperAction(kind) {
+  clearError("paperError");
+  try {
+    const account_id = $("paperAccount").value.trim() || "default";
+    const payload = kind === "resume" ? { account_id, reason: $("paperResumeReason").value.trim() } : { ...await selectedJSON("paperReconcileFile"), account_id };
+    const result = await api(`/v1/paper/${kind}`, { method: "POST", body: JSON.stringify(payload) });
+    if (kind === "reconcile") downloadJSON(result, "paper-reconciliation.json");
+    await refreshPaper(); await evaluatePaper();
+  } catch (error) { showError("paperError", error); }
+}
+
+async function refreshCampaigns() {
+  try {
+    const response = await api("/v1/research/campaigns");
+    $("campaignJournal").innerHTML = response.items.map((row) => `<div class="journal-item"><strong>${escapeHtml(row.name)} · ${escapeHtml(row.status)}</strong><div class="journal-meta">Frozen ${timestamp(row.created_at)} · ${escapeHtml(row.manifest_sha256.slice(0, 12))}</div><button type="button" data-campaign-run="${escapeHtml(row.campaign_id)}" ${row.status === "running" ? "disabled" : ""}>${row.status === "completed" ? "Export result" : "Run frozen evaluation"}</button></div>`).join("") || '<p class="muted">No frozen campaigns.</p>';
+  } catch (error) { showError("journalError", error); }
+}
+async function freezeCampaign() {
+  clearError("journalError");
+  try {
+    const result = await api("/v1/research/campaigns/freeze", { method: "POST", body: JSON.stringify(await selectedJSON("campaignSpecFile")) });
+    $("campaignResult").textContent = `Campaign frozen: ${result.campaign_id}. Run its fixed evaluation when ready.`;
+    await refreshCampaigns();
+  } catch (error) { showError("journalError", error); }
+}
+async function runCampaign(event) {
+  const button = event.target.closest("[data-campaign-run]");
+  if (!button) return;
+  button.disabled = true; clearError("journalError");
+  $("campaignResult").textContent = "Verifying frozen inputs and evaluating historical windows. This may take several minutes…";
+  try {
+    const result = await api(`/v1/research/campaigns/${encodeURIComponent(button.dataset.campaignRun)}/run`, { method: "POST" });
+    downloadJSON(result, `campaign-${result.campaign_id}.json`);
+    $("campaignResult").textContent = "Recorded campaign result exported. Inspect each market's evidence and limitations; this result does not establish live readiness.";
+    await refreshCampaigns();
+  } catch (error) { showError("journalError", error); $("campaignResult").textContent = "Evaluation did not complete."; }
+  finally { button.disabled = false; }
+}
+async function reconcileFunding() {
+  clearError("operationsError");
+  try {
+    const result = await api("/v1/research/funding/reconcile", { method: "POST", body: JSON.stringify(await selectedJSON("fundingReconcileFile")) });
+    $("fundingResult").textContent = result.complete ? "Supplied funding evidence is internally complete. Review its sources and fixed-contract assumptions." : `Incomplete evidence: ${(result.diagnostics || []).map((row) => row.message || row.code || String(row)).join("; ")}`;
+    downloadJSON(result.complete ? result.futures_inputs : result, result.complete ? "futures-inputs.json" : "funding-evidence-review.json");
+  } catch (error) { showError("operationsError", error); }
 }
 
 async function refreshPaper() {
@@ -306,7 +432,7 @@ async function refreshPaper() {
     const [summary, positions, events] = await Promise.all([api(`/v1/paper/status?${query}`), api(`/v1/paper/positions?${query}`), api(`/v1/paper/events?${query}`)]);
     $("paperStatus").textContent = summary.status === "not_started" ? "This paper account has not started. Enable paper tracking for a scan or run the monitor with --paper." : `Account ${summary.account_id} · assumed starting equity ${number(summary.assumed_equity, 2)} USDT · ${number(summary.overdue_observations, 0)} overdue observations. Funding coverage remains incomplete.`;
     $("paperMetrics").innerHTML = [["Open positions", summary.open_positions || 0], ["Unresolved", summary.unresolved_positions || 0], ["Closed outcomes", summary.closed_positions || 0], ["P&L before funding", number(summary.closed_pnl_before_funding, 2)]].map(([label, value]) => `<article class="metric-card"><span>${escapeHtml(label)}</span><strong>${escapeHtml(value)}</strong></article>`).join("");
-    $("paperRows").innerHTML = positions.items.map((item) => `<tr><td>${escapeHtml(item.symbol)}</td><td>${escapeHtml(item.side)}</td><td>${escapeHtml(item.status)}</td><td>${price(item.entry_price)}</td><td>${price(item.exit_price)}</td><td>${number(item.contracts, 8)}</td><td>${number(item.pnl_before_funding, 2)}</td><td>${escapeHtml(item.exit_reason || item.unresolved_reason || "—")}</td></tr>`).join("") || '<tr><td colspan="8">No paper positions.</td></tr>';
+    $("paperRows").innerHTML = positions.items.map((item) => `<tr><td>${escapeHtml(item.symbol)}</td><td>${escapeHtml(item.side)}</td><td>${escapeHtml(item.status)}${item.awaiting_exit_context ? " · awaiting closed context" : ""}</td><td>${price(item.entry_price)}</td><td>${price(item.exit_price)}</td><td>${number(item.remaining_contracts ?? (item.status === "closed" ? 0 : item.contracts), 8)} / ${number(item.original_contracts ?? item.contracts, 8)}</td><td>${number(item.pnl_before_funding, 2)}</td><td>${escapeHtml(item.exit_reason || item.unresolved_reason || "—")}${item.exit_fills?.length ? `<div class="muted">${number(item.exit_fills.length, 0)} recorded exit fills</div>` : ""}</td></tr>`).join("") || '<tr><td colspan="8">No paper positions.</td></tr>';
     $("paperEvents").innerHTML = events.items.map((item) => `<tr><td>${new Date(item.observed_at).toLocaleString()}</td><td>${escapeHtml(item.symbol)}</td><td>${escapeHtml(item.decision)}</td><td>${escapeHtml(item.reason)}</td></tr>`).join("") || '<tr><td colspan="4">No admission events.</td></tr>';
   } catch (error) { showError("paperError", error); }
 }
@@ -406,6 +532,7 @@ function setupTabs() {
     scheduleChartRedraw();
     if (button.dataset.tab === "journal") refreshJournal();
     if (button.dataset.tab === "paper") refreshPaper();
+    if (button.dataset.tab === "operations") refreshOperations();
   }));
 }
 function setDates() {
@@ -420,7 +547,20 @@ function bootstrap() {
   $("backtestButton").addEventListener("click", () => runBacktest(false)); $("validateButton").addEventListener("click", () => runBacktest(true));
   $("refreshJournalButton").addEventListener("click", refreshJournal);
   $("refreshPaperButton").addEventListener("click", refreshPaper);
+  $("refreshOperationsButton").addEventListener("click", refreshOperations);
+  $("startMonitorButton").addEventListener("click", () => operationAction("start"));
+  $("stopMonitorButton").addEventListener("click", () => operationAction("stop"));
+  $("maintainStorageButton").addEventListener("click", () => operationAction("maintain"));
+  $("backupStorageButton").addEventListener("click", () => operationAction("backup"));
+  $("assessReadinessButton").addEventListener("click", assessReadiness);
+  $("evaluatePaperButton").addEventListener("click", evaluatePaper);
+  $("paperResumeButton").addEventListener("click", () => paperAction("resume"));
+  $("paperReconcileButton").addEventListener("click", () => paperAction("reconcile"));
+  $("freezeCampaignButton").addEventListener("click", freezeCampaign);
+  $("fundingReconcileButton").addEventListener("click", reconcileFunding);
   document.addEventListener("click", replayAction);
+  document.addEventListener("click", runCampaign);
+  setInterval(() => { if ($("tab-operations").classList.contains("active")) refreshOperations(); }, 5000);
   $("scanMode").addEventListener("change", () => { $("scanSymbols").disabled = $("scanMode").value === "auto"; });
 }
 document.addEventListener("DOMContentLoaded", bootstrap);
