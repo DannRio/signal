@@ -48,6 +48,61 @@ def test_online_backup_contains_committed_wal_and_restores_into_unused_destinati
         keeper.close()
 
 
+def test_backup_and_restore_fsync_use_writable_file_handles(tmp_path, monkeypatch):
+    """Emulate Windows rejecting fsync on a read-only regular file handle."""
+    from signal_bot import storage_backup
+
+    maintenance = manager(tmp_path)
+    maintenance.store.mark_alert("durable-record", {"value": 42})
+    original_open, original_fsync = Path.open, storage_backup.os.fsync
+    handles, flushed_files = {}, []
+
+    def tracked_open(path, *args, **kwargs):
+        stream = original_open(path, *args, **kwargs)
+        handles[stream.fileno()] = stream
+        return stream
+
+    def writable_fsync(descriptor):
+        stream = handles.get(descriptor)
+        if stream is not None and not stream.closed:
+            if not stream.writable():
+                raise OSError(errno.EBADF, "fsync requires a writable file handle")
+            flushed_files.append(Path(stream.name))
+        original_fsync(descriptor)
+
+    monkeypatch.setattr(Path, "open", tracked_open)
+    monkeypatch.setattr(storage_backup.os, "fsync", writable_fsync)
+    backup = maintenance.backup(reason="manual")
+    restored_to = tmp_path / "restored.sqlite3"
+    verified = maintenance.verify_backup(backup["path"], restore_to=restored_to)
+    assert verified["verified"] and verified["protected_records_match"]
+    assert any(path.name.startswith("signal-stage-") and path.name.endswith(".sqlite3.partial") for path in flushed_files)
+    assert restored_to in flushed_files
+
+
+def test_backup_fsync_failure_is_not_published_or_recorded_as_success(tmp_path, monkeypatch):
+    from signal_bot import storage_backup
+
+    maintenance = manager(tmp_path)
+    original_fsync = storage_backup.os.fsync
+    failed = False
+
+    def failing_fsync(descriptor):
+        nonlocal failed
+        if not failed:
+            failed = True
+            raise OSError(errno.EIO, "durability flush failed")
+        return original_fsync(descriptor)
+
+    monkeypatch.setattr(storage_backup.os, "fsync", failing_fsync)
+    with pytest.raises(OSError, match="durability flush failed"):
+        maintenance.backup(reason="manual")
+    assert failed
+    assert maintenance.status()["last_successful_backup"] is None
+    assert not list((tmp_path / "recovery").rglob("*.sqlite3"))
+    assert not list((tmp_path / "recovery").rglob("*.manifest.json"))
+
+
 def test_backup_reader_does_not_hold_store_writer_lock_and_is_read_only(tmp_path):
     maintenance = manager(tmp_path)
     with maintenance.store.backup_connection() as source:

@@ -25,8 +25,9 @@ jobs:
       - name: Verify public cache, restart and replay behavior
         run: python scripts/check_scaling_public.py
       - name: Measure a fixed twenty-market workload
-        run: python -m signal_bot.launcher --db artifacts/capacity.db benchmark --auto-universe --max-markets 20 --repetitions 2 > artifacts/public-capacity.json
+        run: python scripts/check_capacity_public.py
       - name: Verify managed monitoring, funding collection, frozen research and restore
+        if: ${{ !cancelled() }}
         run: python scripts/check_production_public.py
       - name: Preserve public-data observations
         if: always()
@@ -36,5 +37,7 @@ jobs:
           path: |
             artifacts/public-scaling.json
             artifacts/public-capacity.json
+            artifacts/public-capacity.stdout.txt
+            artifacts/public-capacity.stderr.txt
             artifacts/production-public.json
           if-no-files-found: ignore

@@ -8,6 +8,19 @@ const path=require('node:path');
  const context=await browser.newContext({viewport:{width:1440,height:1100},acceptDownloads:true});
  const page=await context.newPage(),errors=[],requests=[];
  page.on('pageerror',error=>errors.push(error.message));
+ async function assertDetailSpacing(){
+  const rows=await page.evaluate(()=>['monitorDetails','storageDetails'].flatMap(id=>{
+   const cells=Array.from(document.getElementById(id).children);
+   return cells.filter((_,index)=>index%2===0).map((label,index)=>{
+    const value=cells[index*2+1],labelRect=label.getBoundingClientRect(),valueRect=value?.getBoundingClientRect();
+    return {id,label:label.textContent,value:value?.textContent,
+     gap:valueRect?valueRect.left-labelRect.right:null,
+     sameRow:valueRect?Math.abs(valueRect.top-labelRect.top)<1:false};
+   });
+  }));
+  assert.equal(rows.length,10,JSON.stringify(rows));
+  for(const row of rows)assert.ok(row.value&&row.sameRow&&row.gap>=8,JSON.stringify(row));
+ }
  let running=false,backedUp=false,campaignFrozen=false;
  const stamp='2026-12-03T12:00:00Z',unsafe='source <img src=x onerror=alert(1)>';
  function status(){return {
@@ -63,12 +76,35 @@ const path=require('node:path');
  assert.equal((await fundingDownload).suggestedFilename(),'funding-evidence-review.json');
  assert.ok((await page.locator('#fundingResult').textContent()).includes(unsafe));
  assert.equal(await page.locator('#fundingResult img').count(),0);
+ await assertDetailSpacing();
  const artifacts=path.resolve('artifacts/ui');await fs.mkdir(artifacts,{recursive:true});
  await page.evaluate(()=>window.scrollTo(0,0));
  await page.screenshot({path:path.join(artifacts,'operations-desktop.png'),fullPage:true});
  await page.setViewportSize({width:390,height:844});
+ await assertDetailSpacing();
+ for(const [id,result]of [['maintainStorageButton','250'],['backupStorageButton','Backup verified:']]){
+  const button=page.locator(`#${id}`);
+  await button.scrollIntoViewIfNeeded();
+  const bounds=await button.evaluate(element=>{
+   const rect=element.getBoundingClientRect();
+   const hit=document.elementFromPoint(rect.left+rect.width/2,rect.top+rect.height/2);
+   return {id:element.id,left:rect.left,right:rect.right,viewport:innerWidth,
+    visibleText:element.scrollWidth<=element.clientWidth&&element.scrollHeight<=element.clientHeight,
+    clickable:!!hit&&element.contains(hit)};
+  });
+  assert.ok(bounds.left>=0&&bounds.right<=bounds.viewport&&bounds.visibleText&&bounds.clickable,JSON.stringify(bounds));
+  await button.click();
+  await page.waitForFunction(text=>document.getElementById('storageResult').textContent.includes(text),result);
+ }
+ await page.evaluate(()=>window.scrollTo(0,0));
  await page.screenshot({path:path.join(artifacts,'operations-mobile.png'),fullPage:true});
- const width=await page.evaluate(()=>({viewport:innerWidth,page:document.documentElement.scrollWidth}));
+ const width=await page.evaluate(()=>({viewport:innerWidth,page:document.documentElement.scrollWidth,
+  overflowing:Array.from(document.querySelectorAll('#tab-operations,#tab-operations *')).flatMap(element=>{
+   const rect=element.getBoundingClientRect();
+   return rect.width>0&&(rect.left<0||rect.right>innerWidth+1)?[{
+    element:element.id||`${element.tagName.toLowerCase()}.${element.className}`,
+    left:rect.left,right:rect.right,width:rect.width,text:element.textContent.slice(0,100)}]:[];
+  }).slice(0,20)}));
  assert.ok(width.page<=width.viewport+1,JSON.stringify(width));
  await page.setViewportSize({width:1440,height:1100});
  await page.click('[data-tab="journal"]');

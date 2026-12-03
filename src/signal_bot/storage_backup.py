@@ -250,7 +250,9 @@ def create_backup(maintenance, *, reason: str, destination: str | Path | None) -
         raise
     else:
         target.close()
-    with temporary.open("rb") as stream:
+    # Windows requires a writable handle for fsync; r+b preserves the completed
+    # SQLite snapshot while allowing the durability flush before publication.
+    with temporary.open("r+b") as stream:
         os.fsync(stream.fileno())
     os.replace(temporary, stage)
     _sync_directory(staging)

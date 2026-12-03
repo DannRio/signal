@@ -95,6 +95,13 @@ Run the benchmark with the monitor stopped. It freezes the discovered market lis
 before comparing uncached and cached scans. Quotes and candle boundaries can still
 change between trials, so exact decision equality uses frozen offline replay.
 
+The public integration check preserves the benchmark's original statuses and
+coverage. A liquid listing can still have missing candles, an excessive spread or
+an expired decision. Known candle gaps must remain nonactionable; unexpected
+transport, integrity or execution errors fail the check. Safely rejecting a market
+does not count as successfully analyzing it, and four measurement runs cannot
+certify the sustained capacity of your deployment.
+
 ### Windows startup
 
 Review the task XML, then install using the same monitor arguments:

@@ -301,7 +301,7 @@ async function refreshJournal() {
 }
 
 function detailRows(rows) {
-  return rows.map(([label, value]) => `<div><span>${escapeHtml(label)}</span><strong>${escapeHtml(value ?? "—")}</strong></div>`).join("");
+  return rows.map(([label, value]) => `<div>${escapeHtml(label)}</div><div><strong>${escapeHtml(value ?? "—")}</strong></div>`).join("");
 }
 function bytes(value) { return value == null ? "—" : `${number(value / 1024 ** 2, 1)} MiB`; }
 function timestamp(value) { return value ? new Date(value).toLocaleString() : "No record"; }
