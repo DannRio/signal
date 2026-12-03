@@ -3,7 +3,7 @@ name: Public KuCoin data check
 on:
   workflow_dispatch:
   push:
-    branches: ["feature/scanner-observability"]
+    branches: ["feature/production-readiness"]
 
 permissions:
   contents: read
@@ -11,7 +11,7 @@ permissions:
 jobs:
   market-data:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -25,7 +25,20 @@ jobs:
       - name: Verify public cache, restart and replay behavior
         run: python scripts/check_scaling_public.py
       - name: Measure a fixed twenty-market workload
-        run: python -m signal_bot.launcher --db artifacts/capacity.db benchmark --auto-universe --max-markets 20 --repetitions 2 > artifacts/public-capacity.json
+        run: python scripts/check_capacity_public.py
+      - name: Preserve capacity diagnostics before historical research
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: public-capacity-observations
+          path: |
+            artifacts/public-capacity.json
+            artifacts/public-capacity.stdout.txt
+            artifacts/public-capacity.stderr.txt
+          if-no-files-found: ignore
+      - name: Verify managed monitoring, funding collection, frozen research and restore
+        if: ${{ !cancelled() }}
+        run: python scripts/check_production_public.py
       - name: Preserve public-data observations
         if: always()
         uses: actions/upload-artifact@v4
@@ -34,4 +47,9 @@ jobs:
           path: |
             artifacts/public-scaling.json
             artifacts/public-capacity.json
+            artifacts/public-capacity.stdout.txt
+            artifacts/public-capacity.stderr.txt
+            artifacts/production-public.json
+            artifacts/production-public_maintenance/backups/manual/*.sqlite3
+            artifacts/production-public_maintenance/backups/manual/*.manifest.json
           if-no-files-found: ignore

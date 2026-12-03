@@ -35,6 +35,10 @@ Default backtests retain a conservative 10 bps fee estimate per side and 5 bps s
 - A research gate that distinguishes working software from evidence suitable for paper validation
 - Persistent SQLite journal for signals, scans, datasets, alerts, and backtests
 - Console, JSONL, and generic webhook alerts with persistent event/sink deduplication and cooldowns
+- Fenced single-owner monitoring, priority paper quote checks, persisted health and expiring alert retries
+- Versioned shared paper/backtest exit management and sourced monitoring-gap reconciliation
+- Bounded scan retention, compact metrics, sampled archives and verified online SQLite backups
+- Frozen research campaigns with dependency identities, protected input blobs and block-bootstrap uncertainty
 - Local browser dashboard with price chart, signal explanation, scanner, backtest charts, trade ledger, and journal
 - FastAPI endpoints, Docker support, and automated Windows/Ubuntu CI on Python 3.11 and 3.12
 
@@ -61,13 +65,14 @@ Open:
 http://127.0.0.1:8081
 ```
 
-The dashboard has five sections:
+The dashboard has six sections:
 
 1. **Live Signal** — regime, decision, rule alignment, timeframe alignment, price chart, entry, stop and targets.
 2. **Market Scanner** — qualified/blocked/failed outcomes, uniform universe filters, contract quantities, funding context, data diagnostics, and expiry across explicit symbols or a liquid universe.
 3. **Backtest & Validation** — automatic historical download, equity curve, yearly results, trade ledger, OOS testing, cost stress and Monte Carlo analysis.
 4. **Paper outcomes** — hypothetical positions, shared exposure limits, skipped opportunities, outcomes and unresolved monitoring gaps.
-5. **Journal** — persistent signals, datasets, research runs, complete decision replay inputs and measured scan workloads.
+5. **Journal** — persistent signals, datasets, research runs, complete decision replay inputs, measured scan workloads and frozen campaigns.
+6. **Operations** — managed monitor controls, persisted health, storage usage, verified recovery and alert delivery status.
 
 Commands below use installed console commands. Without activating the virtual environment,
 replace `signal-machine` with `.venv\Scripts\python.exe -m signal_bot.launcher` and
@@ -230,6 +235,26 @@ src/signal_bot/
 ```
 
 See [Professional Architecture](docs/PROFESSIONAL_MACHINE.md), [Operations](docs/OPERATIONS.md), and [Validation Standard](docs/VALIDATION.md).
+
+## Managed operations and reproducible research (v2.3)
+
+Start a monitor from **Operations** using the Market Scanner settings, or use the CLI. New paper accounts use the same versioned scale-out policy as historical research; existing accounts keep their recorded policy. A scan or monitor keeps exclusive ownership of the venue inside the shared local database. This prevents separate local clients from competing with its rate limiter. Journal, stored outcomes and health remain available while the monitor owns live data.
+
+```bat
+.venv\Scripts\python.exe -m signal_bot.launcher monitor --auto-universe --max-markets 20 --paper --paper-account baseline-v3 --paper-policy-file examples\paper-policy.json
+.venv\Scripts\python.exe -m signal_bot.launcher monitor-status
+.venv\Scripts\python.exe -m signal_bot.launcher storage-status
+.venv\Scripts\python.exe -m signal_bot.launcher backup --reason manual --verify-replays
+.venv\Scripts\python.exe -m signal_bot.launcher paper-evaluate --account baseline-v3
+```
+
+The example policy adds explicit 2% daily-loss and 10% drawdown admission pauses. These are operational risk limits, not optimized strategy parameters. Adjust them before freezing a new experiment. Resuming admissions requires a recorded reason and never clears unresolved exposure.
+
+The monitor schedules bounded retention and daily backups in a separate worker. A verified backup includes paper accounting, replay dependencies and frozen campaign inputs. Check **Operations** for SQLite runtime warnings, backup/restore receipts and maintenance failures. Protected research/account records are not deleted to force a size cap.
+
+For a Windows current-user logon task, review `scripts\manage-monitor-task.cmd export --output data\monitor-task.xml -- --auto-universe --max-markets 20 --paper --paper-account baseline-v3`, then use the same options with `install`. It uses the project Python directly and does not require PowerShell activation. The computer must remain awake and the user logged in.
+
+See [the production-readiness guide](docs/PRODUCTION_READINESS.md) for storage policy, installation, recovery, frozen research, evidence collection, and the remaining deployment and empirical gates. No result or health badge represents a guarantee of profitability or continuous availability.
 
 ## Scanner evidence and scaling (v2.2)
 

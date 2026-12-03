@@ -182,6 +182,10 @@ class BacktestTrade:
     entry_contracts: float | None = None
     exit_fills: tuple[dict[str, Any], ...] = field(default_factory=tuple)
     partial_exit_skips: tuple[dict[str, Any], ...] = field(default_factory=tuple)
+    entry_regime: str = "unknown"
+    entry_score: float | None = None
+    entry_confidence: float | None = None
+    exit_policy_version: str = "scale_out_v1"
 
 
 @dataclass(frozen=True)

@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>KuCoin Futures Signal Machine</title>
-  <link rel="stylesheet" href="/assets/styles.css?v=2.2.0">
+  <link rel="stylesheet" href="/assets/styles.css?v=2.3.0">
 </head>
 <body>
   <header class="topbar">
@@ -28,6 +28,7 @@
     <button class="tab" data-tab="backtest">Backtest & Validation</button>
     <button class="tab" data-tab="paper">Paper outcomes</button>
     <button class="tab" data-tab="journal">Journal</button>
+    <button class="tab" data-tab="operations">Operations</button>
   </nav>
 
   <main>
@@ -164,11 +165,12 @@
     <section id="tab-paper" class="panel tab-panel">
       <div class="section-heading"><div><h2>Forward paper outcomes</h2><p>Observe hypothetical entries and exits using a fixed policy and shared portfolio limits.</p></div><button id="refreshPaperButton" class="primary">Refresh outcomes</button></div>
       <label>Paper account<input id="paperAccount" value="default"></label>
-      <div class="message info">Default policy: full exit at target 1, with configured fees and adverse slippage. Quote observations are sampled; they cannot prove what happened between samples. Keep the monitor running for ongoing observations. Monitoring gaps retain unresolved exposure and pause new entries.</div>
+      <div class="message info">New accounts use the shared scale-out policy: partial targets, break-even, trailing, and time/regime exits. Existing accounts retain their recorded policy. Sampled quotes cannot prove prices between observations. Monitoring gaps retain unresolved exposure and pause new entries.</div>
       <div id="paperError" class="message error hidden"></div><p id="paperStatus" class="muted"></p>
       <div id="paperMetrics" class="metric-grid"></div>
-      <article class="content-card"><h3>Positions and outcomes</h3><div class="table-wrap"><table><thead><tr><th>Market</th><th>Side</th><th>Status</th><th>Entry</th><th>Exit</th><th>Contracts</th><th>P&amp;L before funding</th><th>Exit / gap reason</th></tr></thead><tbody id="paperRows"></tbody></table></div></article>
+      <article class="content-card"><h3>Positions and outcomes</h3><div class="table-wrap"><table><thead><tr><th>Market</th><th>Side</th><th>Status</th><th>Entry</th><th>Exit</th><th>Contracts left / original</th><th>P&amp;L before funding</th><th>Exit / gap reason</th></tr></thead><tbody id="paperRows"></tbody></table></div></article>
       <article class="content-card"><h3>Admission history</h3><div class="table-wrap"><table><thead><tr><th>Observed</th><th>Market</th><th>Decision</th><th>Reason</th></tr></thead><tbody id="paperEvents"></tbody></table></div></article>
+      <article class="content-card"><div class="section-heading small"><h3>Evidence and risk controls</h3><button id="evaluatePaperButton" class="secondary">Evaluate outcomes</button></div><p id="paperEvidence" class="muted">Evaluate the actual admitted portfolio, including shared risk limits. Results remain before funding until coverage is established.</p><div id="paperGroups" class="journal-list"></div><label>Reason for an explicit risk-reference reset<input id="paperResumeReason" placeholder="Explain why admissions may resume"></label><button id="paperResumeButton" class="secondary">Record risk reset and resume</button><p class="muted">Resuming does not resolve missing observations or release unresolved exposure.</p><details><summary>Reconcile a monitoring gap</summary><p class="muted">Upload sourced observations with position_id, observations, source and reason. The recorded policy verifies the sequence; missing intervals remain unresolved.</p><input id="paperReconcileFile" type="file" accept=".json,application/json"><button id="paperReconcileButton" class="secondary">Verify supplied observations</button></details></article>
     </section>
 
     <section id="tab-journal" class="panel tab-panel">
@@ -185,12 +187,24 @@
       <article class="content-card"><h3>Recent backtests</h3><div id="backtestJournal" class="journal-list"></div></article>
       <article class="content-card"><h3>Decision replay archive</h3><p class="muted">Recent complete input snapshots are retained in a rolling archive. Export evidence you need to keep longer.</p><div id="replayJournal" class="journal-list"></div></article>
       <article class="content-card"><h3>Measured scan workloads</h3><div id="workloadMetrics" class="journal-list"></div></article>
+      <article class="content-card"><h3>Frozen research campaigns</h3><p class="muted">Freeze a specification that names local historical CSV files before running its fixed evaluation. Each campaign preserves data, code and settings; separate market studies are not a shared portfolio.</p><input id="campaignSpecFile" type="file" accept=".json,application/json"><button id="freezeCampaignButton" class="secondary">Freeze campaign</button><div id="campaignJournal" class="journal-list"></div><p id="campaignResult" class="muted"></p></article>
+    </section>
+
+    <section id="tab-operations" class="panel tab-panel">
+      <div class="section-heading"><div><h2>Monitor and recovery</h2><p>See whether scanning, observations, alert delivery and backups are actually working.</p></div><button id="refreshOperationsButton" class="primary">Refresh status</button></div>
+      <div id="operationsError" class="message error hidden"></div>
+      <div id="operationsMetrics" class="metric-grid"></div>
+      <article class="content-card"><h3>Managed monitor</h3><p id="monitorStatus" class="muted">Loading persisted monitor status…</p><p class="muted">Start uses the Market Scanner settings and paper-tracking selection. Keep this application running. Local alerts are recorded in the alert journal. Windows startup can be configured with the supplied task script.</p><div class="button-group"><button id="startMonitorButton" class="primary">Start monitor</button><button id="stopMonitorButton" class="secondary">Stop monitor</button></div><div id="monitorDetails" class="key-value"></div></article>
+      <article class="content-card"><div class="section-heading small"><h3>Deployment evidence</h3><button id="assessReadinessButton" class="secondary">Assess recorded run</button></div><p id="readinessStatus" class="muted">Checks at least 7 days of recorded operation at the current scanner market-count setting, with quote observations and an isolated restore drill. Calendar time alone does not pass.</p><div id="readinessChecks" class="journal-list"></div></article>
+      <article class="content-card"><h3>Storage and verified recovery</h3><p id="storageStatus" class="muted"></p><div class="button-group"><button id="maintainStorageButton" class="secondary">Run bounded cleanup</button><button id="backupStorageButton" class="primary">Back up and verify restore</button></div><p id="storageResult" class="muted"></p><div id="storageDetails" class="key-value"></div><div id="storageWarnings"></div></article>
+      <article class="content-card"><h3>Alert delivery</h3><p class="muted">Retries stop when a signal expires. Delivery IDs allow receivers to deduplicate an uncertain network acknowledgement.</p><div id="outboxStatus" class="journal-list"></div></article>
+      <article class="content-card"><h3>Funding evidence</h3><p class="muted">A rate download alone is incomplete. Reconciliation requires separately sourced settlement times and exact historical mark prices, plus the contract assumptions.</p><input id="fundingReconcileFile" type="file" accept=".json,application/json"><button id="fundingReconcileButton" class="secondary">Check funding evidence</button><p id="fundingResult" class="muted"></p></article>
     </section>
   </main>
 
   <footer>
     Signal-only KuCoin Futures research software. It does not submit orders, bypass geographic restrictions, guarantee profit, or replace venue eligibility and risk checks.
   </footer>
-  <script src="/assets/app.js?v=2.2.0"></script>
+  <script src="/assets/app.js?v=2.3.0"></script>
 </body>
 </html>

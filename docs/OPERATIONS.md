@@ -18,7 +18,7 @@ canvas bitmap scales separately for the display's pixel density. Both charts red
 when their container changes size, their tab reopens, or display density changes.
 
 After upgrading, restart the dashboard and refresh the browser with `Ctrl+F5`.
-The health badge should report `v2.2.0` after the current upgrade. The price chart stays 430 CSS pixels high
+The health badge should report `v2.3.0` after the current upgrade. It distinguishes the web server from the managed monitor. The price chart stays 430 CSS pixels high
 and the equity chart 330; changing Windows display scaling should not increase
 those layout heights. Browser regression checks exercise repeated analyses,
 backtests, resizing, and tab changes at 100%, 125%, and 200% pixel density.
@@ -106,3 +106,5 @@ See [SCANNER_REVIEW.md](SCANNER_REVIEW.md) for defaults and exact qualification/
 ## Measurements, caching and paper outcomes
 
 See [SCALING_AND_PAPER.md](SCALING_AND_PAPER.md) for the v2.2 cache/replay behavior, measured benchmarks, candle-aware monitoring, paper accounts, futures evidence input, and rollback instructions. New tables are additive; paper entry snapshots are retained beyond the rolling diagnostic limit. No private API key is needed.
+
+For v2.3 managed monitoring, policy parity, bounded storage, verified recovery and frozen campaigns, use [PRODUCTION_READINESS.md](PRODUCTION_READINESS.md). Its account-policy and monitor instructions supersede the v2.2 defaults.

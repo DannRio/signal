@@ -12,6 +12,7 @@ import pandas as pd
 
 from .storage import SignalStore
 from .validation import (
+    REQUIRED_COLUMNS,
     DataValidationError,
     drop_incomplete_candle,
     normalize_ccxt_ohlcv,
@@ -180,6 +181,9 @@ class HistoryService:
         duration_ms = int(duration.total_seconds() * 1000)
         if duration_ms <= 0:
             raise ValueError("timeframe duration must be positive.")
+        # The entire download uses one closed-candle boundary. A candle that
+        # closes while pagination is in progress is deferred to the next run.
+        closed_at = pd.Timestamp(datetime.now(UTC))
 
         data_client = client or self.client_factory(
             normalized.exchange_id,
@@ -202,7 +206,9 @@ class HistoryService:
         existing = pd.DataFrame()
         resumed_rows = 0
         if normalized.resume and csv_path.exists():
-            existing = prepare_ohlcv(pd.read_csv(csv_path))
+            existing_raw = pd.read_csv(csv_path, float_precision="round_trip")
+            _reject_conflicting_closed_candles(existing_raw, duration, closed_at)
+            existing = prepare_ohlcv(existing_raw)
             existing = existing.loc[
                 (existing["timestamp"] >= start)
                 & (existing["timestamp"] < end)
@@ -238,6 +244,16 @@ class HistoryService:
             request_count += 1
             if not raw:
                 break
+            try:
+                raw_frame = pd.DataFrame(raw, columns=REQUIRED_COLUMNS)
+                raw_frame["timestamp"] = pd.to_datetime(
+                    raw_frame["timestamp"], unit="ms", utc=True, errors="coerce"
+                )
+            except (TypeError, ValueError, OverflowError) as exc:
+                raise DataValidationError(
+                    "Exchange returned malformed OHLCV rows.", code="malformed_candle"
+                ) from exc
+            _reject_conflicting_closed_candles(raw_frame, duration, closed_at)
             chunk = normalize_ccxt_ohlcv(raw)
             chunk = chunk.loc[
                 (chunk["timestamp"] >= start)
@@ -262,17 +278,17 @@ class HistoryService:
             )
         combined_raw = pd.concat(frames, ignore_index=True)
         before = len(combined_raw)
+        _reject_conflicting_closed_candles(combined_raw, duration, closed_at)
         combined = prepare_ohlcv(combined_raw)
         combined = combined.loc[
             (combined["timestamp"] >= start)
             & (combined["timestamp"] < end)
         ].reset_index(drop=True)
-        now = pd.Timestamp(datetime.now(UTC))
-        if not combined.empty and combined.iloc[-1]["timestamp"] + duration > now:
+        if not combined.empty and combined.iloc[-1]["timestamp"] + duration > closed_at:
             combined = drop_incomplete_candle(
                 combined,
                 normalized.timeframe,
-                now=now,
+                now=closed_at,
             )
         if combined.empty:
             raise DataValidationError(
@@ -378,6 +394,35 @@ def _timestamp(value: datetime | str) -> pd.Timestamp:
     else:
         timestamp = timestamp.tz_convert("UTC")
     return timestamp
+
+
+def _reject_conflicting_closed_candles(
+    data: pd.DataFrame,
+    duration: pd.Timedelta,
+    closed_at: pd.Timestamp,
+) -> None:
+    """Inspect raw duplicates before the general normalizer deduplicates them."""
+    if any(column not in data.columns for column in REQUIRED_COLUMNS):
+        # The standard validator supplies the useful missing-column error.
+        prepare_ohlcv(data)
+    canonical = data.loc[:, REQUIRED_COLUMNS].copy()
+    canonical["timestamp"] = pd.to_datetime(
+        canonical["timestamp"], utc=True, errors="coerce"
+    )
+    for column in REQUIRED_COLUMNS[1:]:
+        canonical[column] = pd.to_numeric(canonical[column], errors="coerce")
+    closed = canonical.loc[canonical["timestamp"] <= closed_at - duration]
+    duplicates = closed.loc[closed["timestamp"].duplicated(keep=False)]
+    if not duplicates.empty and (
+        duplicates.groupby("timestamp")[list(REQUIRED_COLUMNS[1:])]
+        .nunique(dropna=False).gt(1).any().any()
+    ):
+        raise DataValidationError(
+            "Historical source contains conflicting duplicate closed candles. "
+            "Existing history has been preserved. Review the source revision, then "
+            "use a new output directory or an explicit fresh download (resume=False).",
+            code="conflicting_candle",
+        )
 
 
 def _dataset_paths(request: HistoryRequest) -> tuple[Path, Path, str]:

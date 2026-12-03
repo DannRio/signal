@@ -16,7 +16,12 @@ from .engine import RegimeSignalEngine
 from .futures import ContractPlanError, ContractSpec, build_contract_plan
 from .models import MarketSignal, SignalAction, to_dict
 from .replay import ReplayStore, candidate_record, qualification_record
-from .runtime import RequestDeadline, RuntimeMetrics
+from .runtime import (
+    RequestDeadline,
+    RuntimeMetrics,
+    in_priority_checkpoint,
+    priority_checkpoint,
+)
 from .service import CCXTMarketDataClient, LiveMarketRequest, RegimeBotService
 from .storage import SignalStore
 from .validation import timeframe_to_timedelta
@@ -174,6 +179,9 @@ class CCXTUniverseProvider:
 
     def quote_snapshot(self, symbols: tuple[str, ...]) -> dict[str, MarketCandidate]:
         """Observe existing paper exposure even when it leaves the scanned universe."""
+        if not self._markets and self.client is not None:
+            self._markets = self.client.load_markets()
+            self._metadata_observed_at = _utc(self.now_factory())
         tickers = self._fetch_quotes()
         observed = _utc(self.now_factory())
         result = {}
@@ -370,6 +378,7 @@ class ScanItem:
     data_quality: dict[str, Any] = field(default_factory=dict)
     metrics: dict[str, Any] = field(default_factory=dict)
     replay_id: str | None = None
+    management_context: dict[str, Any] | None = None
 
     def is_actionable(self, now: datetime | None = None) -> bool:
         return bool(self.actionable and self.valid_until and _utc(now or datetime.now(UTC)) < datetime.fromisoformat(self.valid_until))
@@ -380,7 +389,8 @@ class ScanItem:
                 "status": self.status, "error_code": self.error_code, "actionable": self.actionable,
                 "blocked_reasons": list(self.blocked_reasons), "valid_until": self.valid_until,
                 "contract_plan": self.contract_plan, "data_quality": self.data_quality,
-                "metrics": self.metrics, "replay_id": self.replay_id}
+                "metrics": self.metrics, "replay_id": self.replay_id,
+                "management_context": self.management_context}
 
 
 @dataclass(frozen=True)
@@ -430,6 +440,7 @@ class MarketScanner:
         self._cache = CandleCache(store) if store is not None else None
         self._replays = ReplayStore(store) if store is not None else None
         self._lock = threading.Lock()
+        self._owner_thread: int | None = None
         self._progress: dict[str, Any] = {"running": False, "completed_markets": 0, "requested_markets": 0, "current_symbol": None}
 
     def progress(self) -> dict[str, Any]:
@@ -445,15 +456,20 @@ class MarketScanner:
         validate_notional_multiple(request.maximum_notional_multiple if request.maximum_notional_multiple is not None else self.engine.config.risk.maximum_notional_multiple)
         if not self._lock.acquire(blocking=False):
             raise ScanInProgressError("A scan is already running. Wait for it to finish before starting another.")
+        self._owner_thread = threading.get_ident()
         try:
             self._progress = {"running": True, "completed_markets": 0, "requested_markets": 0, "current_symbol": None}
             return self._scan(request)
         finally:
             self._progress = {**self._progress, "running": False, "current_symbol": None}
+            self._owner_thread = None
             self._lock.release()
 
     def paper_quotes(self, symbols: tuple[str, ...]) -> dict[str, MarketCandidate]:
-        if not self._lock.acquire(blocking=False):
+        # Only the owning thread's explicit priority callback may temporarily
+        # reuse a held coordinator. Nested scans and other threads stay blocked.
+        reentrant = self._owner_thread == threading.get_ident() and in_priority_checkpoint()
+        if not reentrant and not self._lock.acquire(blocking=False):
             raise ScanInProgressError("A scan is using the shared market-data connection.")
         try:
             provider = self.universe_provider
@@ -461,10 +477,87 @@ class MarketScanner:
                 raise RuntimeError("This provider cannot refresh quotes for open paper positions.")
             client = self._client or getattr(provider, "client", None)
             context = client.operation_context(deadline=RequestDeadline.from_timeout(15)) if hasattr(client, "operation_context") else nullcontext()
-            with context:
-                return provider.quote_snapshot(symbols)
+            exchange = getattr(client, "exchange", None)
+            original_timeout = getattr(exchange, "timeout", None)
+            try:
+                if exchange is not None and hasattr(client, "request_timeout_ms"):
+                    exchange.timeout = client.request_timeout_ms
+                with context:
+                    return provider.quote_snapshot(symbols)
+            finally:
+                if exchange is not None and original_timeout is not None:
+                    exchange.timeout = original_timeout
         finally:
-            self._lock.release()
+            if not reentrant:
+                self._lock.release()
+
+    def prepare_monitor(self, request: ScanRequest) -> None:
+        """Initialize one shared venue adapter, without sending a request."""
+        request = request.normalized()
+        request.validate()
+        if self._client is None and (self.universe_provider is None or self.service_factory is None):
+            self._client = CCXTMarketDataClient(request.exchange_id, request.market_type)
+        if self.universe_provider is None:
+            self.universe_provider = CCXTUniverseProvider(client=self._client, now_factory=self.now_factory)
+
+    @staticmethod
+    def _management_context(analysis: Any, timeframe: str) -> dict[str, Any] | None:
+        frame = analysis.frames.get(timeframe)
+        state = next((item for item in analysis.signal.timeframe_states if item.timeframe == timeframe), None)
+        if frame is None or frame.empty or state is None:
+            return None
+        row = frame.iloc[-1]
+        # Validated OHLCV uses a RangeIndex; timestamp is an explicit column.
+        timestamp = row["timestamp"]
+        value = timestamp.to_pydatetime() if hasattr(timestamp, "to_pydatetime") else datetime.fromisoformat(str(timestamp))
+        if value != state.candle_time:
+            return None
+        values = {name: float(row[name]) for name in ("high", "low", "close")}
+        if not all(math.isfinite(value) and value > 0 for value in (*values.values(), state.atr)):
+            return None
+        return {"timeframe": timeframe, "open_time": timestamp.isoformat(), **values,
+                "atr": state.atr, "regime": analysis.signal.regime.value, "score": analysis.signal.score}
+
+    def paper_contexts(self, symbols: tuple[str, ...], request: ScanRequest) -> dict[str, dict[str, Any]]:
+        """Refresh closed execution context for exposure outside the scan universe.
+
+        Uses the same cached service and rate limiter. Failed symbols are absent
+        so the caller records missing management evidence instead of inventing it.
+        """
+        reentrant = self._owner_thread == threading.get_ident() and in_priority_checkpoint()
+        if not reentrant and not self._lock.acquire(blocking=False):
+            raise ScanInProgressError("A scan is using the shared market-data connection.")
+        if not reentrant:
+            self._owner_thread = threading.get_ident()
+        try:
+            self.prepare_monitor(request)
+            if self.service_factory:
+                service = self.service_factory(self.engine)
+            else:
+                if self._service is None:
+                    self._service = RegimeBotService(self.engine, client_factory=lambda _exchange, _market: self._client)
+                    self._service.cache = self._cache
+                service = self._service
+            result = {}
+            for symbol in symbols:
+                priority_checkpoint()
+                try:
+                    live_request = LiveMarketRequest(exchange_id=request.exchange_id, market_type=request.market_type,
+                                                     symbol=symbol, execution_timeframe=request.execution_timeframe,
+                                                     context_timeframes=request.context_timeframes, limit=request.limit,
+                                                     maximum_staleness_bars=request.maximum_staleness_bars)
+                    analysis = service.analyze_live_result(live_request, as_of=_utc(self.now_factory()),
+                                                          deadline=RequestDeadline.from_timeout(30))
+                    context = self._management_context(analysis, request.execution_timeframe)
+                    if context is not None:
+                        result[symbol] = context
+                except Exception:
+                    continue
+            return result
+        finally:
+            if not reentrant:
+                self._owner_thread = None
+                self._lock.release()
 
     def discover_universe(self, request: ScanRequest) -> UniverseSnapshot:
         """Resolve a fixed benchmark universe before collecting comparable runs."""
@@ -472,6 +565,7 @@ class MarketScanner:
         request.validate()
         if not self._lock.acquire(blocking=False):
             raise ScanInProgressError("A scan is already using the market-data coordinator.")
+        self._owner_thread = threading.get_ident()
         try:
             if self.universe_provider is None:
                 if self._client is None:
@@ -486,6 +580,7 @@ class MarketScanner:
                 candidates = tuple(provider.discover(request.universe_request()))
                 return UniverseSnapshot(candidates, considered_markets=len(candidates))
         finally:
+            self._owner_thread = None
             self._lock.release()
 
     def _scan(self, request: ScanRequest) -> ScanReport:
@@ -528,6 +623,7 @@ class MarketScanner:
                     )
                     service.cache = self._cache if request.use_candle_cache else None
                 for candidate in snapshot.candidates:
+                    priority_checkpoint()
                     self._progress = {"running": True, "completed_markets": len(items), "requested_markets": len(snapshot.candidates), "current_symbol": candidate.symbol}
                     if self.monotonic_factory() - timer >= request.scan_timeout_seconds:
                         items.append(ScanItem(0, candidate, None, "Scan time budget exhausted before this market was analyzed.",
@@ -543,18 +639,21 @@ class MarketScanner:
                         kwargs = {"equity": request.equity, "risk_percent": request.risk_percent,
                                   "maximum_notional_multiple": request.maximum_notional_multiple, "as_of": started}
                         with metrics.measure("market_analysis"):
+                            management_context = None
                             if hasattr(service, "analyze_live_result"):
                                 analysis = service.analyze_live_result(live_request, deadline=deadline, metrics=metrics, **kwargs)
                                 signal, quality = analysis.signal, analysis.metadata
                                 frame_bundles[candidate.symbol] = analysis.frames
                                 market_metrics = {"cache": analysis.cache_stats, **analysis.metrics}
+                                management_context = self._management_context(analysis, request.execution_timeframe)
                             else:
                                 # Compatibility for injected adapters; full replay is explicitly unavailable.
                                 signal = service.analyze_live(live_request, **kwargs)
                                 quality = dict(getattr(service, "last_frame_metadata", {}))
                                 market_metrics = {"replay_available": False}
                         market_metrics["analysis_seconds"] = round(time.monotonic() - market_start, 6)
-                        items.append(ScanItem(0, candidate, signal, None, data_quality=quality, metrics=market_metrics))
+                        items.append(ScanItem(0, candidate, signal, None, data_quality=quality, metrics=market_metrics,
+                                              management_context=management_context))
                     except Exception as exc:
                         items.append(ScanItem(0, candidate, None, str(exc), status="failed",
                                               error_code=getattr(exc, "code", "analysis_failed"),
@@ -589,12 +688,14 @@ class MarketScanner:
         except Exception as exc:
             errors.append({"code": getattr(exc, "code", "universe_unavailable"), "message": str(exc)})
         finished = _utc(self.now_factory())
+        priority_checkpoint()
         items.sort(key=_rank_key)
         items = [replace(item, rank=rank) for rank, item in enumerate(items, 1)]
         if self._replays is not None and request.capture_replay:
             with metrics.measure("snapshot_write"):
                 recorded = []
                 for item in items:
+                    priority_checkpoint()
                     frames = frame_bundles.get(item.candidate.symbol)
                     if item.signal is not None and frames is not None:
                         replay_id = self._replays.capture(frames=frames, request=asdict(request), as_of=started,
@@ -615,6 +716,7 @@ class MarketScanner:
         elif not items:
             status = "empty"
         if self.store is not None:
+            priority_checkpoint()
             with metrics.measure("signal_journal_write"):
                 for item in items:
                     if item.signal is not None and item.status == "analyzed":

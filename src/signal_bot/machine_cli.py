@@ -2,34 +2,40 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import sys
-import time
 from dataclasses import asdict, replace
-from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
 from .alerts import (
-    AlertDispatcher,
     AlertPolicy,
     ConsoleAlertSink,
     JsonlAlertSink,
     WebhookAlertSink,
 )
 from .api import create_app
+from .campaigns import ResearchCampaigns
 from .config import RegimeBotConfig
 from .engine import RegimeSignalEngine
+from .evaluation import paper_evaluation
+from .futures_evidence import FundingEvidenceCollector, reconcile_funding_evidence
 from .futures_research import parse_futures_inputs
 from .history import HistoryService
 from .models import SignalAction, to_dict
-from .observability import next_monitor_delay, summarize_scans
-from .paper import PaperPolicy, PaperTracker
+from .monitoring import ManagedMonitor, MonitorPolicy, MonitorState
+from .observability import summarize_scans
+from .operations import MaintenanceWorker, market_access, paper_account
+from .outbox import AlertOutbox
+from .paper import PaperTracker
 from .paper_monitor import observe_paper_scan
 from .replay import ReplayStore, replay_snapshot
 from .research import ResearchService
 from .scanner import MarketScanner, ScanRequest
+from .service import CCXTMarketDataClient
 from .storage import SignalStore
+from .storage_maintenance import StorageMaintenance
 from .venue import (
     DEFAULT_EXCHANGE_ID,
     DEFAULT_MARKET_TYPE,
@@ -83,6 +89,45 @@ def build_parser() -> argparse.ArgumentParser:
     replay.add_argument("--export", default="", help="Export complete snapshot JSON to this path.")
     paper_status = subparsers.add_parser("paper-status", help="Show paper observations and unresolved exposure.")
     paper_status.add_argument("--account", default="default")
+    paper_evaluate = subparsers.add_parser("paper-evaluate", help="Evaluate actual shared-account outcomes with calendar blocks.")
+    paper_evaluate.add_argument("--account", default="default")
+    paper_evaluate.add_argument("--simulations", type=int, default=2000)
+    paper_resume = subparsers.add_parser("paper-resume", help="Record an explicit risk-reference reset; unresolved exposure stays reserved.")
+    paper_resume.add_argument("--account", default="default")
+    paper_resume.add_argument("--reason", required=True)
+    reconcile = subparsers.add_parser("paper-reconcile", help="Replay sourced missing observations under the recorded position policy.")
+    reconcile.add_argument("--account", default="default")
+    reconcile.add_argument("--file", required=True, help="JSON with position_id, observations, source and reason.")
+    subparsers.add_parser("storage-status", help="Show actual database/WAL usage, retention backlog and verified backups.")
+    maintenance = subparsers.add_parser("storage-maintain", help="Run bounded retention/archive batches.")
+    maintenance.add_argument("--max-batches", type=int, default=4)
+    backup = subparsers.add_parser("backup", help="Create an online SQLite backup and verify an isolated restore.")
+    backup.add_argument("--reason", choices=("manual", "daily", "preupgrade"), default="manual")
+    backup.add_argument("--destination", default=None)
+    backup.add_argument("--verify-replays", action="store_true")
+    verify = subparsers.add_parser("verify-backup", help="Verify backup integrity without replacing the working database.")
+    verify.add_argument("path")
+    verify.add_argument("--restore-to", default=None)
+    verify.add_argument("--verify-replays", action="store_true")
+    subparsers.add_parser("monitor-status", help="Read the persisted worker heartbeat, quote and scan health.")
+    subparsers.add_parser("monitor-stop", help="Request a graceful stop from the current managed monitor.")
+    readiness = subparsers.add_parser("monitor-readiness", help="Assess recorded monitor soak evidence; no elapsed history stays unproven.")
+    readiness.add_argument("--minimum-days", type=float, default=7)
+    readiness.add_argument("--minimum-markets", type=int, default=20)
+    frozen = subparsers.add_parser("campaign-freeze", help="Freeze local data, code, parameters and evaluation rules before a run.")
+    frozen.add_argument("--spec", required=True)
+    campaign = subparsers.add_parser("campaign-run", help="Run a frozen campaign offline; verify all hashes before evaluation.")
+    campaign.add_argument("campaign_id")
+    campaigns = subparsers.add_parser("campaign-status", help="Inspect an immutable campaign or list recent campaigns.")
+    campaigns.add_argument("campaign_id", nargs="?")
+    funding = subparsers.add_parser("collect-funding", help="Preserve public funding rates; marks and independent schedules remain required.")
+    funding.add_argument("--symbol", required=True, type=normalize_symbol)
+    funding.add_argument("--start", required=True, help="Timezone-aware ISO timestamp.")
+    funding.add_argument("--end", required=True, help="Timezone-aware ISO timestamp.")
+    funding.add_argument("--output", required=True)
+    reconcile_funding = subparsers.add_parser("reconcile-funding", help="Verify rate/mark/schedule evidence and export complete futures inputs.")
+    reconcile_funding.add_argument("--file", required=True)
+    reconcile_funding.add_argument("--output", required=True)
     benchmark = subparsers.add_parser("benchmark", help="Measure uncached and cached scans; public data only, no alerts or orders.")
     _add_scan_arguments(benchmark)
     benchmark.add_argument("--repetitions", type=int, default=2)
@@ -107,7 +152,8 @@ def build_parser() -> argparse.ArgumentParser:
         help="Continuously scan, journal, and alert on confirmed signals.",
     )
     _add_scan_arguments(monitor)
-    monitor.add_argument("--interval-seconds", type=int, default=15, help="Target quote-check interval; long scans can overrun it. Candle work is reused until new closed inputs arrive.")
+    monitor.add_argument("--interval-seconds", type=int, default=15, help="Delay between completed scans; candle work is reused until inputs change.")
+    monitor.add_argument("--quote-interval-seconds", type=int, default=15, help="Priority quote target; a synchronous in-flight HTTP request cannot be preempted.")
     monitor.add_argument("--iterations", type=int, default=0)
     monitor.add_argument(
         "--alert-sinks",
@@ -121,6 +167,7 @@ def build_parser() -> argparse.ArgumentParser:
     monitor.add_argument("--paper-account", default="default")
     monitor.add_argument("--paper-risk-budget-percent", type=float, default=2.0)
     monitor.add_argument("--paper-max-positions", type=int, default=5)
+    monitor.add_argument("--paper-policy-file", default="", help="Explicit JSON policy overrides; otherwise existing accounts retain their recorded policy.")
     return parser
 
 
@@ -327,6 +374,78 @@ def main(argv: list[str] | None = None) -> int:
         config = _config(args.config)
         store = SignalStore(args.db)
 
+        if args.command in {"collect-funding", "reconcile-funding"}:
+            destination = Path(args.output)
+            if destination.exists():
+                raise ValueError("Choose a new output filename to preserve existing funding evidence.")
+            if args.command == "collect-funding":
+                with market_access(store):
+                    result = FundingEvidenceCollector(CCXTMarketDataClient(DEFAULT_EXCHANGE_ID, DEFAULT_MARKET_TYPE)).collect(args.symbol, args.start, args.end)
+                output = result
+                success = result["collection_finished"]
+            else:
+                payload = json.loads(Path(args.file).read_text(encoding="utf-8"))
+                result = reconcile_funding_evidence(payload["rate_collection"], payload.get("marks"), payload.get("schedule"),
+                                                      payload.get("contract_spec"), payload.get("contract_spec_source", ""),
+                                                      payload.get("contract_spec_assumption", ""))
+                output = result["futures_inputs"] if result["complete"] else result
+                success = result["complete"]
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            with destination.open("x", encoding="utf-8") as stream:
+                stream.write(json.dumps(output, indent=2, allow_nan=False))
+                stream.flush()
+                os.fsync(stream.fileno())
+            _print_json({"output": str(destination), "status": result["status"], "complete": result["complete"],
+                         "diagnostics": result.get("diagnostics", []), "rates": len(result.get("rates", []))})
+            return 0 if success else 2
+
+        if args.command in {"storage-status", "storage-maintain", "backup", "verify-backup"}:
+            maintenance = StorageMaintenance(store)
+            if args.command == "storage-status":
+                result = maintenance.status()
+            elif args.command == "storage-maintain":
+                result = maintenance.run(max_batches=args.max_batches)
+            elif args.command == "backup":
+                result = maintenance.backup(reason=args.reason, destination=args.destination)
+                result["restore_verification"] = maintenance.verify_backup(result["path"], verify_replays=args.verify_replays)
+            else:
+                result = maintenance.verify_backup(args.path, restore_to=args.restore_to, verify_replays=args.verify_replays)
+            _print_json(result)
+            return 0 if result.get("verified", result.get("restore_verification", {}).get("verified", True)) else 2
+        if args.command in {"monitor-status", "monitor-stop"}:
+            state = MonitorState(store)
+            _print_json(state.request_stop() if args.command == "monitor-stop" else state.status())
+            return 0
+        if args.command == "monitor-readiness":
+            result = MonitorState(store).readiness(minimum_days=args.minimum_days, minimum_markets=args.minimum_markets,
+                                                   lookback_days=max(30, math.ceil(args.minimum_days)))
+            _print_json(result)
+            return 0 if result["ready"] else 2
+        if args.command in {"paper-evaluate", "paper-resume", "paper-reconcile"}:
+            tracker = PaperTracker.open_existing(store, account_id=args.account)
+            if tracker is None:
+                raise ValueError("Paper account has not started.")
+            if args.command == "paper-evaluate":
+                result = paper_evaluation(tracker, simulations=args.simulations)
+            elif args.command == "paper-resume":
+                result = tracker.resume_admissions(reason=args.reason)
+            else:
+                record = json.loads(Path(args.file).read_text(encoding="utf-8"))
+                result = tracker.reconcile_position(record["position_id"], observations=record["observations"],
+                                                     source=record["source"], reason=record["reason"])
+            _print_json(result)
+            return 0
+        if args.command in {"campaign-freeze", "campaign-run", "campaign-status"}:
+            campaigns = ResearchCampaigns(store)
+            if args.command == "campaign-freeze":
+                result = campaigns.freeze(json.loads(Path(args.spec).read_text(encoding="utf-8")), config=config)
+            elif args.command == "campaign-run":
+                result = campaigns.run(args.campaign_id)
+            else:
+                result = campaigns.get(args.campaign_id) if args.campaign_id else {"items": campaigns.recent()}
+            _print_json(result)
+            return 0
+
         if args.command == "metrics":
             _print_json(summarize_scans(store.recent_scans(limit=args.limit)))
             return 0
@@ -368,7 +487,8 @@ def main(argv: list[str] | None = None) -> int:
 
         history = HistoryService(store=store)
         if args.command == "download":
-            frames, results = history.download_bundle(
+            with market_access(store):
+                frames, results = history.download_bundle(
                 exchange_id=args.exchange,
                 market_type=args.market_type,
                 symbol=args.symbol,
@@ -404,23 +524,25 @@ def main(argv: list[str] | None = None) -> int:
             if args.command == "benchmark":
                 if not 1 <= args.repetitions <= 10:
                     raise ValueError("repetitions must be between 1 and 10.")
-                if request.auto_universe:
-                    universe = scanner.discover_universe(request)
-                    if not universe.candidates:
-                        _print_json({"status": "empty", "rejections": [item.to_dict() for item in universe.rejections]})
-                        return 0
-                    request = replace(request, symbols=tuple(item.symbol for item in universe.candidates), auto_universe=False)
-                measurements = []
-                for cached in (False, True):
-                    for _ in range(args.repetitions):
-                        trial = replace(request, use_candle_cache=cached)
-                        report = scanner.scan(trial)
-                        measurements.append({"request": asdict(trial), "result": report.to_dict()})
+                with market_access(store):
+                    if request.auto_universe:
+                        universe = scanner.discover_universe(request)
+                        if not universe.candidates:
+                            _print_json({"status": "empty", "rejections": [item.to_dict() for item in universe.rejections]})
+                            return 0
+                        request = replace(request, symbols=tuple(item.symbol for item in universe.candidates), auto_universe=False)
+                    measurements = []
+                    for cached in (False, True):
+                        for _ in range(args.repetitions):
+                            trial = replace(request, use_candle_cache=cached)
+                            report = scanner.scan(trial)
+                            measurements.append({"request": asdict(trial), "result": report.to_dict()})
                 _print_json({"measurements": measurements, "summary": summarize_scans(measurements),
                              "note": "Public observations use evolving quotes. Use offline replay to assess exact decision parity."})
                 return 2 if any(item["result"]["status"] in {"failed", "degraded"} for item in measurements) else 0
             if args.command == "scan":
-                report = scanner.scan(request)
+                with market_access(store):
+                    report = scanner.scan(request)
                 _print_json(report.to_dict()) if args.json else _print_scan(report)
                 return 2 if report.status in {"failed", "degraded"} else 0
 
@@ -428,56 +550,39 @@ def main(argv: list[str] | None = None) -> int:
                 raise ValueError("interval-seconds must be between 1 and 300.")
             if args.iterations < 0:
                 raise ValueError("iterations cannot be negative.")
-            tracker = PaperTracker(store, account_id=args.paper_account, policy=PaperPolicy(
-                assumed_equity=request.equity, fee_bps=config.risk.fee_bps, slippage_bps=config.risk.slippage_bps,
-                maximum_open_risk_percent=args.paper_risk_budget_percent, max_open_positions=args.paper_max_positions,
-                maximum_gross_notional_multiple=request.maximum_notional_multiple or config.risk.maximum_notional_multiple,
-                maximum_quote_age_seconds=request.maximum_quote_age_seconds,
-            )) if args.paper else None
-            heartbeat = max(1.0, min(float(args.interval_seconds), 60.0, request.maximum_quote_age_seconds / 2))
-            dispatcher = AlertDispatcher(
-                store,
-                policy=AlertPolicy(
-                    actions=(SignalAction.LONG, SignalAction.SHORT),
-                    minimum_confidence=args.minimum_alert_confidence,
-                    minimum_consensus=args.minimum_alert_consensus,
-                    cooldown_minutes=args.alert_cooldown_minutes,
-                ),
-                sinks=_alert_sinks(args.alert_sinks),
-            )
-            iteration = 0
-            while args.iterations == 0 or iteration < args.iterations:
-                cycle_started = time.monotonic()
-                try:
-                    report = scanner.scan(request)
-                    _print_scan(report)
-                    if tracker is not None:
-                        paper_result = observe_paper_scan(scanner, tracker, report)
-                        print(f"Paper: {paper_result['summary']}")
-                    for item in report.items:
-                        if item.signal is not None and item.is_actionable():
-                            delivery = dispatcher.dispatch(
-                                item.signal,
-                                exchange_id=request.exchange_id,
-                                market_type=request.market_type,
-                                context={"scan_run_id": report.run_id, "valid_until": item.valid_until,
-                                         "contract_plan": item.contract_plan, "config_sha256": report.provenance["config_sha256"]},
-                            )
-                            for failure in delivery.failures:
-                                print(f"alert delivery failed for {item.candidate.symbol}: {failure}", file=sys.stderr)
-                except Exception as exc:
-                    print(f"monitor cycle failed: {exc}", file=sys.stderr)
-                    if tracker is not None:
-                        tracker.mark_monitoring_gap(reason="monitor_cycle_failed")
-                iteration += 1
-                if args.iterations and iteration >= args.iterations:
-                    break
-                boundary_delay = next_monitor_delay(now=datetime.now(UTC), timeframes=(request.execution_timeframe, *request.context_timeframes), heartbeat_seconds=heartbeat)
-                time.sleep(min(boundary_delay, max(.05, heartbeat - (time.monotonic() - cycle_started))))
-            return 0
+            supplied = json.loads(Path(args.paper_policy_file).read_text(encoding="utf-8")) if args.paper_policy_file else None
+            if supplied is not None and not isinstance(supplied, dict):
+                raise ValueError("Paper policy overrides must be a JSON object.")
+            existing = PaperTracker.open_existing(store, account_id=args.paper_account) if args.paper else None
+            if supplied is None and existing is None:
+                supplied = {"maximum_open_risk_percent": args.paper_risk_budget_percent,
+                            "max_open_positions": args.paper_max_positions,
+                            "maximum_gross_notional_multiple": request.maximum_notional_multiple or config.risk.maximum_notional_multiple}
+            tracker = paper_account(store, config, account_id=args.paper_account, equity=request.equity,
+                                    quote_age=request.maximum_quote_age_seconds, overrides=supplied) if args.paper else None
+            outbox = AlertOutbox(store, policy=AlertPolicy(actions=(SignalAction.LONG, SignalAction.SHORT),
+                                  minimum_confidence=args.minimum_alert_confidence,
+                                  minimum_consensus=args.minimum_alert_consensus,
+                                  cooldown_minutes=args.alert_cooldown_minutes), sinks=_alert_sinks(args.alert_sinks))
+            maintenance = MaintenanceWorker(StorageMaintenance(store))
+            managed = ManagedMonitor(scanner, request, store=store, tracker=tracker, outbox=outbox,
+                                     policy=MonitorPolicy(scan_interval_seconds=args.interval_seconds,
+                                                          quote_interval_seconds=args.quote_interval_seconds),
+                                     on_scan=_print_scan,
+                                     on_started=maintenance.start,
+                                     observe_scan=lambda scanner, account, report: observe_paper_scan(
+                                         scanner, account, report, request=request,
+                                         allow_admissions=maintenance.last_error is None))
+            try:
+                result = managed.run(iterations=args.iterations)
+                _print_json(result)
+                return 2 if result.get("last_error") else 0
+            finally:
+                maintenance.stop()
 
         futures_inputs = parse_futures_inputs(json.loads(Path(args.futures_inputs).read_text(encoding="utf-8"))) if args.futures_inputs else None
-        frames, datasets = _research_frames(history, args)
+        with market_access(store):
+            frames, datasets = _research_frames(history, args)
         research = ResearchService(config)
         if args.command == "backtest-live":
             result = research.backtest(

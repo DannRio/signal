@@ -89,6 +89,49 @@ _context: ContextVar[tuple[RequestDeadline | None, RuntimeMetrics | None]] = Con
     "signal_data_operation", default=(None, None)
 )
 
+_priority_callback: ContextVar[Callable[[], None] | None] = ContextVar("signal_priority_callback", default=None)
+_priority_running: ContextVar[bool] = ContextVar("signal_priority_running", default=False)
+
+
+class MonitorInterrupted(BaseException):
+    """Cooperative cancellation, deliberately outside market-error isolation.
+
+    A scanner catches ordinary provider failures per market. A lost monitoring
+    lease or an explicit stop must instead unwind the entire serial operation.
+    """
+
+
+@contextmanager
+def priority_context(callback: Callable[[], None]) -> Iterator[None]:
+    token = _priority_callback.set(callback)
+    try:
+        yield
+    finally:
+        _priority_callback.reset(token)
+
+
+def priority_checkpoint() -> None:
+    """Yield this serial venue owner to due observations, without recursive I/O.
+
+    Priority observations have their own short request budget. Their elapsed
+    time still consumes the enclosing scan's wall-clock deadline; that scan
+    cannot lend an expired deadline to an open-position observation.
+    """
+    callback = _priority_callback.get()
+    if callback is None or _priority_running.get():
+        return
+    running = _priority_running.set(True)
+    context = _context.set((None, None))
+    try:
+        callback()
+    finally:
+        _context.reset(context)
+        _priority_running.reset(running)
+
+
+def in_priority_checkpoint() -> bool:
+    return _priority_running.get()
+
 
 def current_operation() -> tuple[RequestDeadline | None, RuntimeMetrics | None]:
     return _context.get()

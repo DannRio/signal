@@ -63,6 +63,7 @@ jobs:
           signal_server_pid=$!
           trap 'kill "$signal_server_pid"' EXIT
           node tests/browser_scanner.cjs
+          node tests/browser_operations.cjs
       - name: Upload UI screenshots
         if: always()
         uses: actions/upload-artifact@v4

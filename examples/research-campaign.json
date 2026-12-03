@@ -1,0 +1,24 @@
+{
+  "name": "KuCoin BTC ETH fixed baseline",
+  "execution_timeframe": "15m",
+  "datasets": {
+    "BTC/USDT:USDT": {
+      "15m": "data/history/kucoinfutures/swap/BTC_USDT-USDT/15m.csv",
+      "1h": "data/history/kucoinfutures/swap/BTC_USDT-USDT/1h.csv",
+      "4h": "data/history/kucoinfutures/swap/BTC_USDT-USDT/4h.csv"
+    },
+    "ETH/USDT:USDT": {
+      "15m": "data/history/kucoinfutures/swap/ETH_USDT-USDT/15m.csv",
+      "1h": "data/history/kucoinfutures/swap/ETH_USDT-USDT/1h.csv",
+      "4h": "data/history/kucoinfutures/swap/ETH_USDT-USDT/4h.csv"
+    }
+  },
+  "starting_equity": 10000,
+  "risk_percent": 0.5,
+  "maximum_notional_multiple": 1,
+  "monte_carlo_simulations": 2000,
+  "window_bars": 8640,
+  "prior_inspection": "unknown",
+  "universe_source": "explicit_fixed_watchlist",
+  "notes": "Record prior parameter trials. Add complete futures_inputs evidence paths per symbol when available. Do not label inspected data unseen."
+}
