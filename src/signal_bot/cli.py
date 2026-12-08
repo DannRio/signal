@@ -12,11 +12,13 @@ from .backtest import RegimeBacktester
 from .config import RegimeBotConfig
 from .engine import RegimeSignalEngine
 from .models import MarketSignal, to_dict
+from .profiles import normalize_timeframes
 from .service import (
     LiveMarketRequest,
     RegimeBotService,
     parse_timeframes,
 )
+from .validation import normalize_timeframe
 from .venue import (
     DEFAULT_EXCHANGE_ID,
     DEFAULT_MARKET_TYPE,
@@ -185,14 +187,8 @@ def _load_config(path: str) -> RegimeBotConfig:
 
 
 def _live_request(args: argparse.Namespace) -> LiveMarketRequest:
-    execution = args.execution_timeframe.strip().lower()
-    contexts = tuple(
-        timeframe
-        for timeframe in parse_timeframes(
-            args.context_timeframes
-        )
-        if timeframe != execution
-    )
+    execution = normalize_timeframe(args.execution_timeframe)
+    contexts = parse_timeframes(args.context_timeframes)
     return LiveMarketRequest(
         exchange_id=args.exchange,
         market_type=args.market_type,
@@ -278,24 +274,21 @@ def _read_csv(path: str) -> pd.DataFrame:
 def _parse_context_csv(
     values: list[str],
 ) -> dict[str, pd.DataFrame]:
-    frames: dict[str, pd.DataFrame] = {}
+    paths: dict[str, str] = {}
     for value in values:
         if "=" not in value:
             raise ValueError(
                 "--context-csv must use TIMEFRAME=PATH format."
             )
         timeframe, path = value.split("=", 1)
-        normalized = timeframe.strip().lower()
-        if not normalized or not path.strip():
+        if not timeframe.strip() or not path.strip():
             raise ValueError(
                 "--context-csv must use TIMEFRAME=PATH format."
             )
-        if normalized in frames:
-            raise ValueError(
-                f"Duplicate context CSV timeframe: {normalized}."
-            )
-        frames[normalized] = _read_csv(path.strip())
-    return frames
+        normalized = normalize_timeframe(timeframe)
+        normalize_timeframes((*paths, normalized))
+        paths[normalized] = path.strip()
+    return {timeframe: _read_csv(path) for timeframe, path in paths.items()}
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -356,13 +349,13 @@ def main(argv: list[str] | None = None) -> int:
                 time.sleep(args.interval_seconds)
             return 0
 
-        execution = args.execution_timeframe.strip().lower()
+        execution = normalize_timeframe(args.execution_timeframe)
+        contexts = _parse_context_csv(args.context_csv)
+        normalize_timeframes((execution, *contexts))
         frames = {
-            execution: _read_csv(args.execution_csv)
+            execution: _read_csv(args.execution_csv),
+            **contexts,
         }
-        frames.update(
-            _parse_context_csv(args.context_csv)
-        )
         result = RegimeBacktester(engine).run(
             symbol=args.symbol,
             frames=frames,

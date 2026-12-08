@@ -10,12 +10,14 @@ from typing import Protocol
 
 import pandas as pd
 
+from .profiles import normalize_timeframes
 from .storage import SignalStore
 from .validation import (
     REQUIRED_COLUMNS,
     DataValidationError,
     drop_incomplete_candle,
     normalize_ccxt_ohlcv,
+    normalize_timeframe,
     prepare_ohlcv,
     timeframe_to_timedelta,
 )
@@ -105,8 +107,7 @@ class HistoryRequest:
         exchange_id = self.exchange_id.strip().lower()
         market_type = self.market_type.strip().lower()
         symbol = self.symbol.strip()
-        timeframe = self.timeframe.strip().lower()
-        timeframe_to_timedelta(timeframe)
+        timeframe = normalize_timeframe(self.timeframe)
         if not exchange_id:
             raise ValueError("exchange_id cannot be empty.")
         if not market_type:
@@ -354,9 +355,7 @@ class HistoryService:
         resume: bool = True,
         strict_gaps: bool = False,
     ) -> tuple[dict[str, pd.DataFrame], dict[str, HistoryResult]]:
-        normalized_timeframes = tuple(
-            dict.fromkeys(value.strip().lower() for value in timeframes if value.strip())
-        )
+        normalized_timeframes = normalize_timeframes(timeframes)
         if not normalized_timeframes:
             raise ValueError("At least one timeframe is required.")
         client = self.client_factory(exchange_id, market_type)

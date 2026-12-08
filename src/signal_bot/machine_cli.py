@@ -18,6 +18,7 @@ from .alerts import (
 from .api import create_app
 from .campaigns import ResearchCampaigns
 from .config import RegimeBotConfig
+from .decision_explanations import strategy_definition
 from .engine import RegimeSignalEngine
 from .evaluation import paper_evaluation
 from .futures_evidence import FundingEvidenceCollector, reconcile_funding_evidence
@@ -30,6 +31,13 @@ from .operations import MaintenanceWorker, market_access, paper_account
 from .outbox import AlertOutbox
 from .paper import PaperTracker
 from .paper_monitor import observe_paper_scan
+from .profiles import (
+    DEFAULT_PROFILE_ID,
+    normalize_timeframes,
+    profile_catalog,
+    resolve_profile,
+    timeframe_plan,
+)
 from .replay import ReplayStore, replay_snapshot
 from .research import ResearchService
 from .scanner import MarketScanner, ScanRequest
@@ -61,6 +69,9 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--config", default="")
     parser.add_argument("--db", default="data/signal_machine.db")
     subparsers = parser.add_subparsers(dest="command", required=True)
+
+    profiles = subparsers.add_parser("profiles", help="Show configured timeframe profiles or preview a selection, without market access.")
+    _add_profile_arguments(profiles)
 
     dashboard = subparsers.add_parser("dashboard", help="Run the local dashboard.")
     dashboard.add_argument("--host", default="127.0.0.1")
@@ -190,6 +201,12 @@ def _add_market_arguments(parser: argparse.ArgumentParser) -> None:
     )
 
 
+def _add_profile_arguments(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--profile", dest="profile_id", default=None, help="Named timeframe profile, or custom. Omitted fields use the 15m baseline.")
+    parser.add_argument("--execution-timeframe", default=None)
+    parser.add_argument("--context-timeframes", default=None)
+
+
 def _add_scan_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--exchange",
@@ -217,8 +234,7 @@ def _add_scan_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--scan-timeout-seconds", type=float, default=180.0)
     parser.add_argument("--no-candle-cache", action="store_true", help="Fetch full windows for baseline measurements.")
     parser.add_argument("--no-replay-capture", action="store_true", help="Disable rolling diagnostic snapshots for this scan.")
-    parser.add_argument("--execution-timeframe", default="15m")
-    parser.add_argument("--context-timeframes", default="1h,4h")
+    _add_profile_arguments(parser)
     parser.add_argument(
         "--limit",
         type=validate_kline_limit,
@@ -236,8 +252,7 @@ def _add_scan_arguments(parser: argparse.ArgumentParser) -> None:
 
 def _add_research_arguments(parser: argparse.ArgumentParser) -> None:
     _add_market_arguments(parser)
-    parser.add_argument("--execution-timeframe", default="15m")
-    parser.add_argument("--context-timeframes", default="1h,4h")
+    _add_profile_arguments(parser)
     parser.add_argument("--start", required=True)
     parser.add_argument("--end", required=True)
     parser.add_argument("--equity", type=float, default=10_000.0)
@@ -267,11 +282,13 @@ def _scan_request(args: argparse.Namespace) -> ScanRequest:
     auto = bool(args.auto_universe)
     if not symbols and not auto:
         auto = True
+    profile = resolve_profile(args.profile_id, args.execution_timeframe, args.context_timeframes)
     return ScanRequest(
         exchange_id=exchange_id,
         market_type=market_type,
-        execution_timeframe=args.execution_timeframe,
-        context_timeframes=_items(args.context_timeframes),
+        execution_timeframe=profile["execution_timeframe"],
+        context_timeframes=tuple(profile["context_timeframes"]),
+        profile_id=profile["id"],
         symbols=symbols,
         auto_universe=auto,
         quote_currencies=normalize_quote_currencies(
@@ -296,10 +313,8 @@ def _research_frames(
     history: HistoryService,
     args: argparse.Namespace,
 ):
-    execution = args.execution_timeframe.strip().lower()
-    timeframes = tuple(
-        dict.fromkeys((execution, *_items(args.context_timeframes)))
-    )
+    profile = resolve_profile(args.profile_id, args.execution_timeframe, args.context_timeframes)
+    timeframes = tuple(profile["timeframes"])
     return history.download_bundle(
         exchange_id=args.exchange,
         market_type=args.market_type,
@@ -372,6 +387,14 @@ def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     try:
         config = _config(args.config)
+        if args.command == "profiles":
+            if any(value is not None for value in (args.profile_id, args.execution_timeframe, args.context_timeframes)):
+                profile = resolve_profile(args.profile_id, args.execution_timeframe, args.context_timeframes)
+                result = {"profile": profile, "plan": timeframe_plan(profile["execution_timeframe"], profile["context_timeframes"], config)}
+            else:
+                result = {"profiles": profile_catalog(config), "default_profile_id": DEFAULT_PROFILE_ID}
+            _print_json({**result, "strategy": strategy_definition(config)})
+            return 0
         store = SignalStore(args.db)
 
         if args.command in {"collect-funding", "reconcile-funding"}:
@@ -407,7 +430,7 @@ def main(argv: list[str] | None = None) -> int:
                 result = maintenance.run(max_batches=args.max_batches)
             elif args.command == "backup":
                 result = maintenance.backup(reason=args.reason, destination=args.destination)
-                result["restore_verification"] = maintenance.verify_backup(result["path"], verify_replays=args.verify_replays)
+                result["restore_verification"] = maintenance.verify_isolated_restore(result["path"], verify_replays=args.verify_replays)
             else:
                 result = maintenance.verify_backup(args.path, restore_to=args.restore_to, verify_replays=args.verify_replays)
             _print_json(result)
@@ -492,7 +515,7 @@ def main(argv: list[str] | None = None) -> int:
                 exchange_id=args.exchange,
                 market_type=args.market_type,
                 symbol=args.symbol,
-                timeframes=_items(args.timeframes),
+                timeframes=normalize_timeframes(args.timeframes),
                 start=args.start,
                 end=args.end,
                 output_dir=args.output_dir,
@@ -580,6 +603,8 @@ def main(argv: list[str] | None = None) -> int:
             finally:
                 maintenance.stop()
 
+        profile = resolve_profile(args.profile_id, args.execution_timeframe, args.context_timeframes)
+        selection = {"profile": profile, "plan": timeframe_plan(profile["execution_timeframe"], profile["context_timeframes"], config)}
         futures_inputs = parse_futures_inputs(json.loads(Path(args.futures_inputs).read_text(encoding="utf-8"))) if args.futures_inputs else None
         with market_access(store):
             frames, datasets = _research_frames(history, args)
@@ -588,7 +613,7 @@ def main(argv: list[str] | None = None) -> int:
             result = research.backtest(
                 symbol=args.symbol,
                 frames=frames,
-                execution_timeframe=args.execution_timeframe,
+                execution_timeframe=profile["execution_timeframe"],
                 starting_equity=args.equity,
                 risk_percent=args.risk_percent,
                 maximum_notional_multiple=args.maximum_notional_multiple,
@@ -601,7 +626,8 @@ def main(argv: list[str] | None = None) -> int:
                     "exchange_id": args.exchange,
                     "market_type": args.market_type,
                     "symbol": args.symbol,
-                    "execution_timeframe": args.execution_timeframe,
+                    "execution_timeframe": profile["execution_timeframe"],
+                    "timeframe_profile": selection,
                     "start": args.start,
                     "end": args.end,
                 },
@@ -615,6 +641,7 @@ def main(argv: list[str] | None = None) -> int:
                 },
                 "result": to_dict(result),
                 "diagnostics": diagnostics,
+                "timeframe_profile": selection,
             }
             if args.json:
                 _print_json(payload)
@@ -631,7 +658,7 @@ def main(argv: list[str] | None = None) -> int:
         validation = research.full_validation(
             symbol=args.symbol,
             frames=frames,
-            execution_timeframe=args.execution_timeframe,
+            execution_timeframe=profile["execution_timeframe"],
             starting_equity=args.equity,
             risk_percent=args.risk_percent,
             maximum_notional_multiple=args.maximum_notional_multiple,
@@ -644,7 +671,8 @@ def main(argv: list[str] | None = None) -> int:
                 "exchange_id": args.exchange,
                 "market_type": args.market_type,
                 "symbol": args.symbol,
-                "execution_timeframe": args.execution_timeframe,
+                "execution_timeframe": profile["execution_timeframe"],
+                "timeframe_profile": selection,
                 "start": args.start,
                 "end": args.end,
                 "mode": "full_validation",
@@ -652,7 +680,7 @@ def main(argv: list[str] | None = None) -> int:
             result=validation,
         )
         if args.json:
-            _print_json({"run_id": run_id, "validation": validation})
+            _print_json({"run_id": run_id, "validation": validation, "timeframe_profile": selection})
         else:
             gate = validation["gate"]
             base = validation["base"]["summary"]

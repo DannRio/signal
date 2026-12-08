@@ -1,0 +1,43 @@
+{
+  "name": "KuCoin fixed calendar timeframe comparison",
+  "mode": "timeframe_profile_comparison",
+  "comparison_purpose": "exploratory",
+  "baseline_profile": "intraday_15m",
+  "profiles": [
+    "intraday_15m",
+    "intraday_30m",
+    "intraday_15m_daily"
+  ],
+  "calendar": {
+    "train": {"start": "2025-01-01T00:00:00Z", "end": "2025-07-01T00:00:00Z"},
+    "validation": {"start": "2025-07-01T00:00:00Z", "end": "2025-10-01T00:00:00Z"},
+    "test": {"start": "2025-10-01T00:00:00Z", "end": "2026-01-01T00:00:00Z"}
+  },
+  "datasets": {
+    "BTC/USDT:USDT": {
+      "15m": "data/history/kucoinfutures/swap/BTC_USDT-USDT/15m.csv",
+      "30m": "data/history/kucoinfutures/swap/BTC_USDT-USDT/30m.csv",
+      "1h": "data/history/kucoinfutures/swap/BTC_USDT-USDT/1h.csv",
+      "4h": "data/history/kucoinfutures/swap/BTC_USDT-USDT/4h.csv",
+      "1d": "data/history/kucoinfutures/swap/BTC_USDT-USDT/1d.csv"
+    },
+    "ETH/USDT:USDT": {
+      "15m": "data/history/kucoinfutures/swap/ETH_USDT-USDT/15m.csv",
+      "30m": "data/history/kucoinfutures/swap/ETH_USDT-USDT/30m.csv",
+      "1h": "data/history/kucoinfutures/swap/ETH_USDT-USDT/1h.csv",
+      "4h": "data/history/kucoinfutures/swap/ETH_USDT-USDT/4h.csv",
+      "1d": "data/history/kucoinfutures/swap/ETH_USDT-USDT/1d.csv"
+    }
+  },
+  "starting_equity": 10000,
+  "risk_percent": 0.5,
+  "maximum_notional_multiple": 1,
+  "monte_carlo_simulations": 2000,
+  "prior_inspection": "unknown",
+  "prior_trials": {
+    "count": null,
+    "notes": "Record all known previous profile or parameter trials. Unknown is not evidence that these dates were unseen."
+  },
+  "universe_source": "explicit_fixed_watchlist",
+  "notes": "Illustrative fixed dates: supply complete CSVs with at least 220 CLOSED candles before train start in EVERY timeframe, including daily, for BOTH markets. No dates, markets or profiles are silently shortened. Optional intraday_15m_weekly also requires 1w CSVs and at least 220 pre-train weekly candles. Supply complete futures_inputs evidence per market for historical funding and contract lots; missing funding is not zero. All profiles retain identical configured thresholds, fees, slippage and the 96-bar holding limit (24h at 15m; 48h at 30m). Comparison consumes this test period for exploratory selection; any future confirmation requires new dates and a separately frozen plan."
+}

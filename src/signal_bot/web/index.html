@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>KuCoin Futures Signal Machine</title>
-  <link rel="stylesheet" href="/assets/styles.css?v=2.3.0">
+  <link rel="stylesheet" href="/assets/styles.css?v=2.4.0">
 </head>
 <body>
   <header class="topbar">
@@ -45,6 +45,7 @@
         <label>Exchange<input id="liveExchange" value="kucoinfutures" readonly></label>
         <label>Market type<input id="liveMarketType" value="swap" readonly></label>
         <label>Symbol<input id="liveSymbol" value="BTC/USDT:USDT"></label>
+        <label class="span-2">Timeframe profile<select id="liveProfile" disabled><option value="intraday_15m">Loading profiles…</option><option value="custom">Custom</option></select></label>
         <label>Entry timeframe<select id="liveExecution"><option>5m</option><option selected>15m</option><option>30m</option><option>1h</option><option>4h</option></select></label>
         <label>Context timeframes<input id="liveContexts" value="1h,4h"></label>
         <label>Account equity<input id="liveEquity" type="number" value="10000" min="1"></label>
@@ -52,6 +53,7 @@
         <label>Notional cap (× equity)<input id="liveLeverage" type="number" value="1" min="0.1" max="5" step="0.1"></label>
         <label>Chart candles<input id="liveChartBars" type="number" value="240" min="50" max="500"></label>
       </div>
+      <article class="profile-card" aria-label="Live signal timeframe plan"><h3>Timeframe plan</h3><div id="liveProfilePlan" aria-live="polite"><p class="muted">Loading the strategy's timeframe requirements…</p></div></article>
       <div class="message info"><strong>Sizing note:</strong> the notional cap limits modeled position value relative to equity. It does not set leverage on KuCoin, convert base quantity to contracts, or calculate liquidation price.</div>
 
       <div id="liveLoading" class="loading hidden">Fetching closed candles and evaluating the market…</div>
@@ -86,6 +88,8 @@
           </article>
         </div>
 
+        <article class="content-card"><h3>Decision checks</h3><div id="liveDecisionExplanation" class="decision-explanation"></div></article>
+
         <article class="content-card">
           <h3>Timeframe diagnostics</h3>
           <div class="table-wrap"><table><thead><tr><th>Timeframe</th><th>Regime</th><th>Score</th><th>Alignment</th><th>ADX</th><th>RSI</th><th>ATR %</th><th>Volume ratio</th></tr></thead><tbody id="timeframeRows"></tbody></table></div>
@@ -109,11 +113,13 @@
         <label>Maximum spread (bps)<input id="scanSpread" type="number" value="25" min="1"></label>
         <label>Max quote age (seconds)<input id="scanQuoteAge" type="number" value="30" min="1" max="300"></label>
         <label>Scan budget (seconds)<input id="scanTimeout" type="number" value="180" min="10" max="900"></label>
+        <label class="span-2">Timeframe profile<select id="scanProfile" disabled><option value="intraday_15m">Loading profiles…</option><option value="custom">Custom</option></select></label>
         <label>Entry timeframe<input id="scanExecution" value="15m"></label>
         <label>Context timeframes<input id="scanContexts" value="1h,4h"></label>
         <label>Track this scan in paper account<select id="scanPaper"><option value="off">Off</option><option value="on">On — hypothetical only</option></select></label>
         <label>Paper account<input id="scanPaperAccount" value="default"></label>
       </div>
+      <article class="profile-card" aria-label="Scanner timeframe plan"><h3>Timeframe plan</h3><div id="scanProfilePlan" aria-live="polite"><p class="muted">Loading the strategy's timeframe requirements…</p></div></article>
       <div class="message info">Rule alignment is not a win probability. Qualified setups expire with their quote or decision candle. Risk estimates include configured fees and slippage; funding, liquidation, and combined portfolio exposure require separate review.</div>
       <div id="scanLoading" class="loading hidden">Checking markets and reusing validated candle history…</div>
       <div id="scanError" class="message error hidden"></div>
@@ -136,6 +142,7 @@
         <label>Exchange<input id="btExchange" value="kucoinfutures" readonly></label>
         <label>Market type<input id="btMarketType" value="swap" readonly></label>
         <label>Symbol<input id="btSymbol" value="BTC/USDT:USDT"></label>
+        <label class="span-2">Timeframe profile<select id="btProfile" disabled><option value="intraday_15m">Loading profiles…</option><option value="custom">Custom</option></select></label>
         <label>Entry timeframe<input id="btExecution" value="15m"></label>
         <label>Context timeframes<input id="btContexts" value="1h,4h"></label>
         <label>Start date<input id="btStart" type="date"></label>
@@ -145,11 +152,13 @@
         <label>Notional cap (× equity)<input id="btLeverage" type="number" value="1" min="0.1" max="5" step="0.1"></label>
         <label>Monte Carlo paths<input id="btMonteCarlo" type="number" value="2000" min="100" max="100000"></label>
       </div>
+      <article class="profile-card" aria-label="Backtest timeframe plan"><h3>Timeframe plan</h3><div id="btProfilePlan" aria-live="polite"><p class="muted">Loading the strategy's timeframe requirements…</p></div></article>
       <label class="content-card">Futures evidence file (optional JSON)<input id="futuresEvidenceFile" type="file" accept=".json,application/json"><span class="muted">Supply contract specifications, settlement schedules, historical funding rates and mark prices to enable futures accounting. Missing evidence is never replaced with zero funding.</span></label>
       <div class="message info">The validation gate checks untouched test data, cost stress, trade count, drawdown, and Monte Carlo risk. Historical funding and contract-lot accounting require a complete evidence file. Maintenance margin and liquidation remain outside this simulation.</div>
       <div id="btLoading" class="loading hidden">Downloading historical candles and simulating trades. Large date ranges may take several minutes…</div>
       <div id="btError" class="message error hidden"></div>
       <div id="btResults" class="hidden">
+        <p id="btEvaluatedProfile" class="muted"></p>
         <div class="metric-grid" id="btMetrics"></div>
         <p id="futuresSimulation" class="message info"></p>
         <div class="chart-card"><h3>Equity curve</h3><canvas id="equityChart" height="330"></canvas></div>
@@ -187,7 +196,7 @@
       <article class="content-card"><h3>Recent backtests</h3><div id="backtestJournal" class="journal-list"></div></article>
       <article class="content-card"><h3>Decision replay archive</h3><p class="muted">Recent complete input snapshots are retained in a rolling archive. Export evidence you need to keep longer.</p><div id="replayJournal" class="journal-list"></div></article>
       <article class="content-card"><h3>Measured scan workloads</h3><div id="workloadMetrics" class="journal-list"></div></article>
-      <article class="content-card"><h3>Frozen research campaigns</h3><p class="muted">Freeze a specification that names local historical CSV files before running its fixed evaluation. Each campaign preserves data, code and settings; separate market studies are not a shared portfolio.</p><input id="campaignSpecFile" type="file" accept=".json,application/json"><button id="freezeCampaignButton" class="secondary">Freeze campaign</button><div id="campaignJournal" class="journal-list"></div><p id="campaignResult" class="muted"></p></article>
+      <article class="content-card"><h3>Frozen research campaigns</h3><p class="muted">Freeze a specification that names local historical CSV files before running its fixed evaluation. A profile comparison uses the same recorded test interval and baseline. Each campaign preserves data, code and settings; separate market studies are not a shared portfolio.</p><label>Campaign or profile-comparison specification (JSON)<input id="campaignSpecFile" type="file" accept=".json,application/json"></label><button id="freezeCampaignButton" class="secondary">Freeze campaign</button><div id="campaignJournal" class="journal-list"></div><p id="campaignResult" class="muted" aria-live="polite"></p><div id="campaignComparison" class="hidden"></div></article>
     </section>
 
     <section id="tab-operations" class="panel tab-panel">
@@ -205,6 +214,6 @@
   <footer>
     Signal-only KuCoin Futures research software. It does not submit orders, bypass geographic restrictions, guarantee profit, or replace venue eligibility and risk checks.
   </footer>
-  <script src="/assets/app.js?v=2.3.0"></script>
+  <script src="/assets/app.js?v=2.4.0"></script>
 </body>
 </html>

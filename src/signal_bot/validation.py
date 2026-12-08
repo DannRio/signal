@@ -27,8 +27,30 @@ class DataValidationError(ValueError):
         self.code = code
 
 
+def normalize_timeframe(timeframe: str) -> str:
+    """Normalize exchange candle names without turning months into minutes.
+
+    ``7d`` is the supported user-facing spelling of a weekly candle. It must
+    become ``1w`` before exchange lookup, cache identity or UTC grid alignment.
+    CCXT uses capital ``M`` for calendar months, which this engine does not
+    support; lowercasing that token would silently request minute candles.
+    """
+    if not isinstance(timeframe, str):
+        raise ValueError("A timeframe must be a string such as 15m, 1h, 1d, or 1w.")
+    value = timeframe.strip()
+    if value.endswith("M"):
+        raise ValueError("Monthly candles (capital M) are not supported; use lowercase m for minutes.")
+    value = value.lower()
+    if not _TIMEFRAME_PATTERN.fullmatch(value):
+        raise ValueError(
+            f"Unsupported timeframe {timeframe!r}. Use values such as "
+            "15m, 1h, 4h, 1d, or 1w."
+        )
+    return "1w" if value == "7d" else value
+
+
 def timeframe_to_timedelta(timeframe: str) -> pd.Timedelta:
-    match = _TIMEFRAME_PATTERN.fullmatch(timeframe.strip().lower())
+    match = _TIMEFRAME_PATTERN.fullmatch(normalize_timeframe(timeframe))
     if not match:
         raise ValueError(
             f"Unsupported timeframe {timeframe!r}. Use values such as "
@@ -170,6 +192,7 @@ def validate_live_window(
     Price/volume validation is performed by ``normalize_ccxt_ohlcv`` before
     this temporal check. Weekly exchange bars are anchored to Monday UTC.
     """
+    timeframe = normalize_timeframe(timeframe)
     if data.empty:
         raise DataValidationError(
             f"No usable {'closed ' if closed_candles_only else ''}{timeframe} candles.",
@@ -234,11 +257,13 @@ def ensure_unique_timeframes(frames: dict[str, pd.DataFrame]) -> None:
             "At least one timeframe is required."
         )
     normalized: set[str] = set()
+    durations: set[int] = set()
     for timeframe in frames:
-        value = timeframe.strip().lower()
-        timeframe_to_timedelta(value)
-        if value in normalized:
+        value = normalize_timeframe(timeframe)
+        duration = timeframe_to_timedelta(value).value
+        if value in normalized or duration in durations:
             raise DataValidationError(
-                f"Duplicate timeframe: {value}"
+                f"Duplicate or equivalent timeframe: {value}"
             )
         normalized.add(value)
+        durations.add(duration)

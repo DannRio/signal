@@ -582,3 +582,26 @@ class StorageMaintenance:
         validate_restore_destination(self, path, restore_to)
         with self._lease():
             return verify_backup(self, path=path, restore_to=restore_to, verify_replays=verify_replays)
+
+    def verify_isolated_restore(self, path: str | Path, *, verify_replays: bool = True) -> dict[str, Any]:
+        """Restore and read a separate copy, then remove that disposable drill.
+
+        The retained backup and its manifest are unchanged. The receipt records
+        that the restored file was temporary, so it is not mistaken for another
+        retained recovery copy.
+        """
+        from tempfile import TemporaryDirectory
+
+        from .storage_backup import verify_backup
+
+        with self._lease():
+            if self.staging_dir is not None:
+                self.staging_dir.mkdir(parents=True, exist_ok=True)
+            with TemporaryDirectory(prefix="restore-check-", dir=self.staging_dir) as directory:
+                result = verify_backup(self, path=path, restore_to=Path(directory) / "restored.sqlite3",
+                                       verify_replays=verify_replays)
+            result = {**result, "isolated_restore": True, "temporary_restore_removed": True}
+            with self.store._connection() as writer:
+                writer.execute("INSERT INTO storage_maintenance_state VALUES ('last_backup_verification',?) "
+                               "ON CONFLICT(name) DO UPDATE SET payload_json=excluded.payload_json", (canonical(result),))
+            return result

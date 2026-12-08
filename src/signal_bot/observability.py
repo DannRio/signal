@@ -7,7 +7,7 @@ from hashlib import sha256
 from typing import Any
 
 from .replay import canonical_json
-from .validation import timeframe_to_timedelta
+from .validation import normalize_timeframe, timeframe_to_timedelta
 
 
 def _percentile(values: list[float], fraction: float) -> float | None:
@@ -84,6 +84,7 @@ def next_monitor_delay(*, now: datetime, timeframes: tuple[str, ...], heartbeat_
     seconds = now.astimezone(UTC).timestamp()
     delay = heartbeat_seconds
     for timeframe in timeframes:
+        timeframe = normalize_timeframe(timeframe)
         period = timeframe_to_timedelta(timeframe).total_seconds()
         origin = datetime(1970, 1, 5, tzinfo=UTC).timestamp() if timeframe.endswith("w") else 0
         previous = math.floor((seconds - origin) / period) * period + origin

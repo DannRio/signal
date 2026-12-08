@@ -1,4 +1,5 @@
 import json
+from pathlib import Path
 
 import pandas as pd
 from fastapi.testclient import TestClient
@@ -27,6 +28,11 @@ def test_dashboard_backup_performs_verified_isolated_restore(tmp_path):
     assert response.status_code == 200, response.text
     verification = response.json()["restore_verification"]
     assert verification["verified"]
+    assert verification["isolated_restore"]
+    assert verification["restored_to"] != verification["path"]
+    assert verification["restored_to"] is not None
+    assert verification["temporary_restore_removed"]
+    assert not Path(verification["restored_to"]).exists()
     assert verification["live_accounting_state_modified"] is False
     assert client.get("/v1/storage/status").json()["last_verified_restore"]["sha256"] == verification["sha256"]
 

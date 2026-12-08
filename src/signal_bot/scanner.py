@@ -15,6 +15,7 @@ from .candle_cache import CandleCache
 from .engine import RegimeSignalEngine
 from .futures import ContractPlanError, ContractSpec, build_contract_plan
 from .models import MarketSignal, SignalAction, to_dict
+from .profiles import resolve_profile, timeframe_plan
 from .replay import ReplayStore, candidate_record, qualification_record
 from .runtime import (
     RequestDeadline,
@@ -307,8 +308,8 @@ def candidate_rejection(candidate: MarketCandidate, request: UniverseRequest, *,
 class ScanRequest:
     exchange_id: str
     market_type: str = "swap"
-    execution_timeframe: str = "15m"
-    context_timeframes: tuple[str, ...] = ("1h", "4h")
+    execution_timeframe: str | None = None
+    context_timeframes: tuple[str, ...] | None = None
     symbols: tuple[str, ...] = ()
     auto_universe: bool = False
     quote_currencies: tuple[str, ...] = ("USDT",)
@@ -324,12 +325,17 @@ class ScanRequest:
     scan_timeout_seconds: float = 180.0
     use_candle_cache: bool = True
     capture_replay: bool = True
+    profile_id: str | None = None
+
+    def __post_init__(self) -> None:
+        profile = resolve_profile(self.profile_id, self.execution_timeframe, self.context_timeframes)
+        object.__setattr__(self, "execution_timeframe", profile["execution_timeframe"])
+        object.__setattr__(self, "context_timeframes", tuple(profile["context_timeframes"]))
+        object.__setattr__(self, "profile_id", profile["id"])
 
     def normalized(self) -> ScanRequest:
         exchange_id, market_type = enforce_venue(self.exchange_id, self.market_type)
         return replace(self, exchange_id=exchange_id, market_type=market_type, symbols=normalize_symbols(self.symbols),
-                       execution_timeframe=self.execution_timeframe.strip().lower(),
-                       context_timeframes=tuple(dict.fromkeys(value.strip().lower() for value in self.context_timeframes)),
                        quote_currencies=normalize_quote_currencies(self.quote_currencies))
 
     def universe_request(self) -> UniverseRequest:
@@ -359,8 +365,8 @@ class ScanRequest:
             raise ValueError("scan_timeout_seconds must be between 10 and 900.")
         duration = timeframe_to_timedelta(self.execution_timeframe)
         for value in self.context_timeframes:
-            if timeframe_to_timedelta(value) < duration:
-                raise ValueError("Context timeframes cannot be lower than the execution timeframe.")
+            if timeframe_to_timedelta(value) <= duration:
+                raise ValueError("Context timeframes must be strictly higher than the execution timeframe.")
 
 
 @dataclass(frozen=True)
@@ -422,7 +428,9 @@ class ScanReport:
         result["items"] = [item.to_dict() for item in self.items]
         result["rejections"] = [item.to_dict() for item in self.rejections]
         result["errors"] = list(self.errors)
-        return result
+        from .decision_explanations import explain_scan_report
+
+        return explain_scan_report(result)
 
 
 class MarketScanner:
@@ -545,6 +553,7 @@ class MarketScanner:
                     live_request = LiveMarketRequest(exchange_id=request.exchange_id, market_type=request.market_type,
                                                      symbol=symbol, execution_timeframe=request.execution_timeframe,
                                                      context_timeframes=request.context_timeframes, limit=request.limit,
+                                                     profile_id=request.profile_id,
                                                      maximum_staleness_bars=request.maximum_staleness_bars)
                     analysis = service.analyze_live_result(live_request, as_of=_utc(self.now_factory()),
                                                           deadline=RequestDeadline.from_timeout(30))
@@ -635,6 +644,7 @@ class MarketScanner:
                         live_request = LiveMarketRequest(exchange_id=request.exchange_id, market_type=request.market_type,
                                                          symbol=candidate.symbol, execution_timeframe=request.execution_timeframe,
                                                          context_timeframes=request.context_timeframes, limit=request.limit,
+                                                         profile_id=request.profile_id,
                                                          maximum_staleness_bars=request.maximum_staleness_bars)
                         kwargs = {"equity": request.equity, "risk_percent": request.risk_percent,
                                   "maximum_notional_multiple": request.maximum_notional_multiple, "as_of": started}
@@ -802,7 +812,12 @@ class MarketScanner:
                 versions[package] = version(package)
             except PackageNotFoundError:
                 versions[package] = "unavailable"
+        profile = resolve_profile(request.profile_id, request.execution_timeframe, request.context_timeframes)
         return {"schema_version": 2, "config_sha256": fingerprint, "engine_config": config,
+                "profile_id": profile["id"],
+                "timeframe_profile": {"profile": profile, "plan": timeframe_plan(
+                    request.execution_timeframe, request.context_timeframes, self.engine.config,
+                )},
                 "versions": versions, "ranking": "actionability_then_rule_alignment_not_expected_return",
                 "confidence_is_probability": False, "execution_enabled": False,
                 "funding_in_risk_estimate": False, "portfolio_exposure_checked": False}

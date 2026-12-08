@@ -1,7 +1,7 @@
 "use strict";
 
 const $ = (id) => document.getElementById(id);
-const state = { lastSnapshot: null, lastScanReport: null, lastEquityCurve: null, autoTimer: null, chartFrame: null, monitorRunning: false };
+const state = { lastSnapshot: null, lastScanReport: null, lastEquityCurve: null, autoTimer: null, chartFrame: null, monitorRunning: false, profiles: [], profileRequests: {}, profileTimers: {}, profileCatalogRequest: 0 };
 
 function escapeHtml(value) {
   return String(value ?? "")
@@ -44,6 +44,134 @@ function showError(id, error) {
 function clearError(id) { $(id).classList.add("hidden"); $(id).textContent = ""; }
 function actionClass(action) { return `action-${String(action || "").toLowerCase()}`; }
 
+function profilePayload(prefix) {
+  return {
+    profile_id: $(`${prefix}Profile`).value || "custom",
+    execution_timeframe: $(`${prefix}Execution`).value.trim(),
+    context_timeframes: $(`${prefix}Contexts`).value.trim(),
+  };
+}
+function historyDuration(row) {
+  if (row.minimum_history_seconds == null) return "Unavailable";
+  const days = Number(row.minimum_history_seconds) / 86400;
+  if (String(row.timeframe).endsWith("w")) return `${number(days / 7, 1)} weeks (${number(days, 1)} days)`;
+  return days >= 1 ? `${number(days, 1)} days` : `${number(days * 24, 1)} hours`;
+}
+function renderProfilePlan(prefix, result) {
+  const profile = result.profile, plan = result.plan;
+  if (!profile || !plan || !Array.isArray(plan.timeframes)) throw new Error("The server did not return a complete timeframe plan.");
+  const tag = profile.id === "custom" ? "Custom configuration" : profile.experimental ? "Experiment" : "Baseline";
+  const context = plan.context_timeframes?.length ? plan.context_timeframes.join(", ") : "none";
+  const veto = plan.highest_timeframe_veto || {};
+  const holding = plan.holding || {};
+  const warnings = (plan.warnings || []).map((warning) => `<div class="message warning">${escapeHtml(warning)}</div>`).join("");
+  const rows = plan.timeframes.map((row) => `<tr><td>${escapeHtml(row.timeframe)}</td><td>${escapeHtml(row.role)}</td><td>${percent(Number(row.weight) * 100, 1)}</td><td>${number(row.minimum_bars, 0)}</td><td>${escapeHtml(historyDuration(row))}</td></tr>`).join("");
+  const vetoText = veto.description || (veto.enabled === false ? "No separate context timeframe selected." : `Highest context checked: ${veto.context_timeframe || plan.highest_timeframe}. Strong-conflict threshold: |score| > ${number(veto.score_threshold, 1)}.`);
+  $(`${prefix}ProfilePlan`).innerHTML = `<div class="profile-heading"><strong>${escapeHtml(profile.label)}</strong><span class="badge ${profile.experimental || profile.id === "custom" ? "caution" : "neutral"}">${escapeHtml(tag)}</span></div>
+    <p class="muted">Entry: <strong>${escapeHtml(plan.execution_timeframe)}</strong> · Context: <strong>${escapeHtml(context)}</strong></p>
+    <p>${escapeHtml(plan.score_note || "Scores and rule alignment describe the strategy's rules; they are not win probabilities.")}</p>
+    <details><summary>Weights, minimum history, and exit limits</summary><div class="table-wrap"><table><thead><tr><th>Timeframe</th><th>Role</th><th>Weight</th><th>Min. closed candles</th><th>Minimum history</th></tr></thead><tbody>${rows}</tbody></table></div>
+    <div class="profile-facts"><p><strong>Highest-context veto:</strong> ${escapeHtml(vetoText)}</p><p><strong>Required timeframe agreement:</strong> ${percent(Number(plan.minimum_consensus) * 100, 1)}</p>
+    <p><strong>Maximum holding period:</strong> ${number(holding.maximum_bars, 0)} ${escapeHtml(holding.timeframe || plan.execution_timeframe)} candles (${number(holding.maximum_hours, 1)} hours). A stop, target, or other exit rule can close a position earlier.</p>
+    <p class="muted">Historical tests need this initial candle history before the evaluated interval. Changing the entry timeframe also changes the elapsed time represented by a bar-based holding limit.</p></div></details>${warnings}`;
+}
+function scheduleProfilePreview(prefix, delay = 0) {
+  const request = (state.profileRequests[prefix] || 0) + 1;
+  state.profileRequests[prefix] = request;
+  clearTimeout(state.profileTimers[prefix]);
+  $(`${prefix}ProfilePlan`).innerHTML = '<p class="muted">Checking the selected timeframe requirements…</p>';
+  state.profileTimers[prefix] = setTimeout(async () => {
+    try {
+      const result = await api("/v1/strategy/preview", { method: "POST", body: JSON.stringify(profilePayload(prefix)) });
+      if (state.profileRequests[prefix] === request) renderProfilePlan(prefix, result);
+    } catch (error) {
+      if (state.profileRequests[prefix] === request) {
+        $(`${prefix}ProfilePlan`).innerHTML = `<div class="message error">Timeframe plan unavailable: ${escapeHtml(error.message)} Check the selected timeframes before running.</div>`;
+      }
+    }
+  }, delay);
+}
+function setupProfiles() {
+  const prefixes = ["live", "scan", "bt"];
+  for (const prefix of prefixes) {
+    $(`${prefix}Profile`).addEventListener("change", () => {
+      const selected = state.profiles.find((profile) => profile.id === $(`${prefix}Profile`).value);
+      if (selected) {
+        const execution = $(`${prefix}Execution`);
+        if (execution.tagName === "SELECT" && !Array.from(execution.options).some((option) => option.value === selected.execution_timeframe)) {
+          execution.add(new Option(selected.execution_timeframe, selected.execution_timeframe));
+        }
+        execution.value = selected.execution_timeframe;
+        $(`${prefix}Contexts`).value = selected.context_timeframes.join(",");
+      }
+      scheduleProfilePreview(prefix);
+    });
+    for (const suffix of ["Execution", "Contexts"]) {
+      $(`${prefix}${suffix}`).addEventListener("input", () => {
+        $(`${prefix}Profile`).value = "custom";
+        scheduleProfilePreview(prefix, 250);
+      });
+    }
+  }
+  refreshProfileCatalog();
+}
+async function refreshProfileCatalog() {
+  const prefixes = ["live", "scan", "bt"];
+  const request = ++state.profileCatalogRequest;
+  for (const prefix of prefixes) {
+    state.profileRequests[prefix] = (state.profileRequests[prefix] || 0) + 1;
+    clearTimeout(state.profileTimers[prefix]);
+    $(`${prefix}Profile`).disabled = true;
+  }
+  try {
+    const catalog = await api("/v1/strategy/profiles");
+    if (request !== state.profileCatalogRequest) return;
+    if (!Array.isArray(catalog.profiles) || !catalog.profiles.length) throw new Error("No strategy profiles were returned.");
+    state.profiles = catalog.profiles;
+    for (const prefix of prefixes) {
+      const selector = $(`${prefix}Profile`), current = selector.value;
+      selector.innerHTML = catalog.profiles.map((profile) => `<option value="${escapeHtml(profile.id)}">${escapeHtml(profile.label)}${profile.experimental ? " · experiment" : " · baseline"}</option>`).join("") + '<option value="custom">Custom</option>';
+      selector.value = current === "custom" ? "custom" : (catalog.profiles.some((profile) => profile.id === current) ? current : catalog.default_profile_id);
+      if (!selector.value) selector.value = "custom";
+      selector.disabled = false;
+      scheduleProfilePreview(prefix);
+    }
+  } catch (error) {
+    if (request !== state.profileCatalogRequest) return;
+    state.profiles = [];
+    for (const prefix of prefixes) {
+      const selector = $(`${prefix}Profile`);
+      selector.innerHTML = '<option value="custom">Custom</option>';
+      selector.disabled = false;
+      $(`${prefix}ProfilePlan`).innerHTML = `<div class="message error">Profile catalog unavailable: ${escapeHtml(error.message)} Your explicit timeframe fields are preserved.</div>`;
+    }
+  }
+}
+
+function decisionExplanationHtml(explanation, expired = false) {
+  if (!explanation) return '<p class="muted">Structured decision checks were not included in this recorded result. Review its original reasons and diagnostics.</p>';
+  const outcomes = { actionable: "Actionable at observation", blocked: "Blocked", watch_long: "Watch long", watch_short: "Watch short", no_trade: "No trade", failed: "Data or evaluation failed", signal_only: "Signal only — execution checks pending" };
+  const stageLabels = { passed: "Passed", blocked: "Blocked", waiting: "Waiting", not_evaluated: "Not evaluated", not_checked: "Not checked", failed: "Failed" };
+  const stageClasses = { passed: "passed", blocked: "blocked", waiting: "watch", not_evaluated: "unchecked", not_checked: "unchecked", failed: "failed" };
+  const stages = (explanation.stages || []).map((stage) => `<section class="decision-stage stage-${stageClasses[stage.status] || "unavailable"}"><h4>${escapeHtml(stage.label)}<span>${escapeHtml(stageLabels[stage.status] || stage.status)}</span></h4><p>${escapeHtml(stage.detail)}</p></section>`).join("");
+  const contributions = (explanation.timeframes || []).map((row) => `<tr><td>${escapeHtml(row.timeframe)}${row.highest_context ? '<span class="baseline-label">Highest context</span>' : ""}</td><td>${row.weight == null ? "—" : percent(row.weight * 100, 1)}</td><td>${number(row.score, 2)}</td><td>${number(row.weighted_score, 2)}</td><td>${row.agrees_with_direction == null ? "Not directional" : row.agrees_with_direction ? "Agrees" : "Opposes / neutral"}</td></tr>`).join("");
+  const limits = (explanation.limits || []).map((line) => `<li>${escapeHtml(line)}</li>`).join("");
+  return `<p class="decision-summary"><strong>${expired ? "Expired recorded decision" : escapeHtml(outcomes[explanation.outcome] || explanation.outcome)}</strong><br>${escapeHtml(explanation.summary)}</p>
+    ${expired ? '<div class="message warning">The quote or decision validity has expired. These are historical checks; run a new scan for current qualification.</div>' : ""}
+    <div class="decision-stages">${stages}</div>
+    ${contributions ? `<details class="scan-rejections"><summary>Recorded timeframe contributions</summary><div class="table-wrap"><table><thead><tr><th>Timeframe</th><th>Weight</th><th>Score</th><th>Weighted contribution</th><th>Direction</th></tr></thead><tbody>${contributions}</tbody></table></div></details>` : ""}
+    ${limits ? `<ul class="decision-limits muted">${limits}</ul>` : ""}<p class="muted">Scores and rule alignment are not win probabilities.</p>`;
+}
+function evaluatedProfileText(value) {
+  if (!value?.profile) return "";
+  const profile = value.profile;
+  return `Evaluated profile: ${profile.label} · entry ${profile.execution_timeframe} · context ${(profile.context_timeframes || []).join(", ") || "none"}`;
+}
+function evaluatedProfileHtml(value) {
+  const description = evaluatedProfileText(value);
+  return description ? `<p class="muted">${escapeHtml(description)}</p>` : "";
+}
+
 async function checkHealth() {
   try {
     const health = await fetch("/health").then((r) => r.json());
@@ -57,6 +185,7 @@ async function checkHealth() {
 
 function livePayload() {
   return {
+    ...profilePayload("live"),
     exchange_id: $("liveExchange").value.trim(),
     market_type: $("liveMarketType").value,
     symbol: $("liveSymbol").value.trim(),
@@ -90,6 +219,7 @@ function renderLive(snapshot) {
   $("candleValue").textContent = new Date(signal.generated_at).toLocaleString();
   renderTradePlan(signal);
   renderReasons(signal);
+  $("liveDecisionExplanation").innerHTML = `${evaluatedProfileHtml(snapshot.timeframe_profile)}${decisionExplanationHtml(snapshot.decision_explanation)}`;
   renderTimeframes(signal.timeframe_states || []);
   drawCandles($("priceChart"), snapshot.candles || [], signal.entry_plan);
 }
@@ -125,6 +255,7 @@ function renderTimeframes(states) {
 function scannerPayload() {
   const mode = $("scanMode").value;
   return {
+    ...profilePayload("scan"),
     exchange_id: $("scanExchange").value.trim(), market_type: $("scanMarketType").value,
     symbols: mode === "explicit" ? $("scanSymbols").value.trim() : "", auto_universe: mode === "auto",
     quote_currencies: $("scanQuotes").value.trim(), max_markets: Number($("scanMax").value),
@@ -159,7 +290,7 @@ function scanItemIsCurrent(item, now = Date.now()) {
 function renderScanReport(report) {
   const currentCount = report.items.filter((item) => scanItemIsCurrent(item)).length;
   $("scanSummary").textContent = `${report.status.toUpperCase()} · ${currentCount} qualified now · ${report.analyzed_markets} analyzed · ${report.blocked_markets} blocked · ${report.failed_markets} failed · ${report.rejected_markets} rejected · ${number(report.duration_seconds, 1)}s`;
-  $("scanAudit").textContent = `Snapshot ${new Date(report.started_at).toLocaleString()} · ${report.considered_markets} considered · ${report.excluded_by_limit} excluded by market limit · Run ${report.run_id || "not journaled"}`;
+  $("scanAudit").textContent = `Snapshot ${new Date(report.started_at).toLocaleString()} · ${report.considered_markets} considered · ${report.excluded_by_limit} excluded by market limit · Run ${report.run_id || "not journaled"}${report.timeframe_profile ? ` · ${evaluatedProfileText(report.timeframe_profile)}` : ""}`;
   $("scanMessages").innerHTML = (report.errors || []).map((error) => `<div class="message error"><strong>${escapeHtml(error.code)}</strong>: ${escapeHtml(error.message)}</div>`).join("") || (report.status === "empty" ? '<div class="message info">No markets passed the filters. Review the rejection reasons below.</div>' : "");
   const counters = report.metrics?.counters || {};
   $("scanMetrics").innerHTML = [
@@ -171,7 +302,7 @@ function renderScanReport(report) {
   $("scanRows").innerHTML = report.items.map((item) => {
     const candidate = item.candidate;
     const signal = item.signal;
-    if (!signal || item.status === "failed") return `<tr><td>${item.rank}</td><td>${escapeHtml(candidate.symbol)}</td><td colspan="8" class="negative-text">FAILED [${escapeHtml(item.error_code)}] ${escapeHtml(item.error)}</td></tr>`;
+    if (!signal || item.status === "failed") return `<tr><td>${number(item.rank, 0)}</td><td>${escapeHtml(candidate.symbol)}</td><td colspan="7" class="negative-text">FAILED [${escapeHtml(item.error_code)}] ${escapeHtml(item.error)}</td><td><details><summary>Decision checks</summary><div class="scan-detail">${decisionExplanationHtml(item.decision_explanation)}</div></details></td></tr>`;
     const current = scanItemIsCurrent(item);
     const expired = item.actionable && !current;
     const label = item.status === "blocked" ? "BLOCKED" : expired ? "EXPIRED" : current ? `QUALIFIED ${signal.action.toUpperCase()}` : signal.action.replaceAll("_", " ").toUpperCase();
@@ -194,7 +325,7 @@ function renderScanReport(report) {
       <td>${escapeHtml(signal.regime.replaceAll("_", " "))}</td><td>${percent(signal.confidence, 1)}</td>
       <td>${percent(signal.consensus * 100, 0)}</td><td>${number(candidate.quote_volume, 0)}</td>
       <td>${number(candidate.spread_bps, 1)}</td><td>${plan ? number(plan.contracts, 8) : "—"}</td>
-      <td><details><summary>Diagnostics</summary><div class="scan-detail">${details.map((value) => `<p>${escapeHtml(value)}</p>`).join("")}${item.replay_id ? `<button type="button" data-replay="${escapeHtml(item.replay_id)}">Verify replay</button><button type="button" data-export-replay="${escapeHtml(item.replay_id)}">Export inputs</button>` : ""}</div></details></td></tr>`;
+      <td><details><summary>Diagnostics</summary><div class="scan-detail">${decisionExplanationHtml(item.decision_explanation, expired)}${details.map((value) => `<p>${escapeHtml(value)}</p>`).join("")}${item.replay_id ? `<button type="button" data-replay="${escapeHtml(item.replay_id)}">Verify replay</button><button type="button" data-export-replay="${escapeHtml(item.replay_id)}">Export inputs</button>` : ""}</div></details></td></tr>`;
   }).join("") || '<tr><td colspan="10">No analyzed markets in this scan.</td></tr>';
   $("scanRejections").innerHTML = (report.rejections || []).map((item) => `<tr><td>${escapeHtml(item.symbol)}</td><td>${escapeHtml(item.code)}</td><td>${escapeHtml(item.reason)}</td></tr>`).join("") || '<tr><td colspan="3">No markets rejected.</td></tr>';
 }
@@ -211,6 +342,7 @@ setInterval(updateScanExpiry, 1000);
 
 function backtestPayload() {
   return {
+    ...profilePayload("bt"),
     exchange_id: $("btExchange").value.trim(), market_type: $("btMarketType").value,
     symbol: $("btSymbol").value.trim(), execution_timeframe: $("btExecution").value.trim(),
     context_timeframes: $("btContexts").value.trim(), start: $("btStart").value,
@@ -236,12 +368,14 @@ function renderBacktestResponse(response) {
   const result = response.result;
   const diagnostics = response.diagnostics;
   renderBacktestCore(result, diagnostics);
+  $("btEvaluatedProfile").textContent = evaluatedProfileText(response.timeframe_profile);
   $("validationGate").innerHTML = '<p class="muted">Run Full validation to test untouched data, cost stress, and Monte Carlo risk.</p>';
 }
 function renderValidationResponse(response) {
   const validation = response.validation;
   const base = validation.base;
   renderBacktestCore(base.summary, base);
+  $("btEvaluatedProfile").textContent = evaluatedProfileText(response.timeframe_profile);
   renderGate(validation.gate, validation);
 }
 function renderBacktestCore(result, diagnostics) {
@@ -305,6 +439,16 @@ function detailRows(rows) {
 }
 function bytes(value) { return value == null ? "—" : `${number(value / 1024 ** 2, 1)} MiB`; }
 function timestamp(value) { return value ? new Date(value).toLocaleString() : "No record"; }
+function verifiedIsolatedRestore(receipt) {
+  return receipt?.verified === true && Boolean(receipt.restored_to) && receipt.protected_records_match === true;
+}
+function restoreVerificationLabel(receipt) {
+  if (!receipt) return "No record";
+  if (receipt.verified !== true) return "Verification did not pass";
+  if (!receipt.restored_to) return "Backup checked only; no isolated restore";
+  if (receipt.protected_records_match !== true) return "Isolated copy recorded; protected records unverified";
+  return timestamp(receipt.verified_at);
+}
 function downloadJSON(value, filename) {
   const url = URL.createObjectURL(new Blob([JSON.stringify(value, null, 2)], { type: "application/json" }));
   const link = document.createElement("a"); link.href = url; link.download = filename; link.click();
@@ -329,7 +473,7 @@ async function refreshOperations() {
     $("startMonitorButton").disabled = !!monitor.running;
     $("stopMonitorButton").disabled = !monitor.running;
     $("storageStatus").textContent = `${bytes(storage.database.physical_bytes)} database and WAL · ${number(storage.scans.count, 0)} retained reports · ${bytes(storage.database.free_space_bytes)} free. ${storage.scans.retention_backlog ? "Retention work remains pending." : "Retention is within the configured limits."}`;
-    $("storageDetails").innerHTML = detailRows([["Latest backup", timestamp(storage.last_successful_backup?.created_at)], ["Isolated restore verified", timestamp(storage.last_verified_restore?.verified_at)], ["Oldest retained scan", timestamp(storage.scans.oldest_retained_at)], ["Database durability", `${storage.database.journal_mode} / ${storage.database.synchronous}`], ["SQLite runtime", storage.runtime.version], ["Maintenance problem", result.maintenance.local_error || result.maintenance.last_record?.error || "None recorded"]]);
+    $("storageDetails").innerHTML = detailRows([["Latest backup", timestamp(storage.last_successful_backup?.created_at)], ["Isolated restore verified", restoreVerificationLabel(storage.last_verified_restore)], ["Oldest retained scan", timestamp(storage.scans.oldest_retained_at)], ["Database durability", `${storage.database.journal_mode} / ${storage.database.synchronous}`], ["SQLite runtime", storage.runtime.version], ["Maintenance problem", result.maintenance.local_error || result.maintenance.last_record?.error || "None recorded"]]);
     $("storageWarnings").innerHTML = storage.warnings.map((warning) => `<div class="message error">${escapeHtml(warning.message)}</div>`).join("");
     $("outboxStatus").innerHTML = Object.entries(counts).map(([status, count]) => `<div class="journal-item"><strong>${escapeHtml(status)}: ${number(count, 0)}</strong></div>`).join("") || '<p class="muted">No alert delivery records yet.</p>';
     checkHealth();
@@ -350,7 +494,11 @@ async function operationAction(action) {
     if (action === "backup") {
       $("storageResult").textContent = "Creating an online backup and verifying an isolated restore…";
       const result = await api("/v1/storage/backup", { method: "POST", body: JSON.stringify({ reason: "manual" }) });
-      $("storageResult").textContent = result.restore_verification.verified ? `Backup verified: ${result.path}` : "Restore verification did not pass. Review the recorded evidence.";
+      const verified = result.restore_verification;
+      $("storageResult").textContent = verifiedIsolatedRestore(verified)
+        ? `Backup verified: ${result.path}. An isolated restored copy and its protected records were verified. ${verified.replays?.checked ? `${number(verified.replays.checked, 0)} pinned replay(s) checked; ${number(verified.replays.remaining_unchecked || 0, 0)} remain unchecked.` : "No pinned replays were checked; replay recovery evidence is still unproven."}`
+        : verified?.verified === true ? `Backup integrity verified: ${result.path}. An isolated restore with matching protected records has not been verified.`
+          : "Restore verification did not pass. Review the recorded evidence.";
     }
     await refreshOperations();
   } catch (error) { showError("operationsError", error); }
@@ -392,24 +540,55 @@ async function paperAction(kind) {
 async function refreshCampaigns() {
   try {
     const response = await api("/v1/research/campaigns");
-    $("campaignJournal").innerHTML = response.items.map((row) => `<div class="journal-item"><strong>${escapeHtml(row.name)} · ${escapeHtml(row.status)}</strong><div class="journal-meta">Frozen ${timestamp(row.created_at)} · ${escapeHtml(row.manifest_sha256.slice(0, 12))}</div><button type="button" data-campaign-run="${escapeHtml(row.campaign_id)}" ${row.status === "running" ? "disabled" : ""}>${row.status === "completed" ? "Export result" : "Run frozen evaluation"}</button></div>`).join("") || '<p class="muted">No frozen campaigns.</p>';
+    $("campaignJournal").innerHTML = response.items.map((row) => `<div class="journal-item"><strong>${escapeHtml(row.name)} · ${escapeHtml(row.status)}</strong><div class="journal-meta">${row.mode === "timeframe_profile_comparison" ? "Exploratory profile comparison · " : ""}Frozen ${timestamp(row.created_at)} · ${escapeHtml(row.manifest_sha256.slice(0, 12))}</div><button type="button" data-campaign-run="${escapeHtml(row.campaign_id)}" ${row.status === "running" ? "disabled" : ""}>${row.status === "completed" ? "View and export result" : "Run frozen evaluation"}</button></div>`).join("") || '<p class="muted">No frozen campaigns.</p>';
   } catch (error) { showError("journalError", error); }
 }
 async function freezeCampaign() {
   clearError("journalError");
+  $("freezeCampaignButton").disabled = true;
   try {
     const result = await api("/v1/research/campaigns/freeze", { method: "POST", body: JSON.stringify(await selectedJSON("campaignSpecFile")) });
     $("campaignResult").textContent = `Campaign frozen: ${result.campaign_id}. Run its fixed evaluation when ready.`;
     await refreshCampaigns();
   } catch (error) { showError("journalError", error); }
+  finally { $("freezeCampaignButton").disabled = false; }
+}
+function signedNumber(value, digits = 2, suffix = "") {
+  return value == null ? "—" : `${Number(value) > 0 ? "+" : ""}${number(value, digits)}${suffix}`;
+}
+function renderCampaignComparison(result) {
+  const container = $("campaignComparison");
+  container.classList.toggle("hidden", result.mode !== "timeframe_profile_comparison");
+  container.innerHTML = "";
+  if (result.mode !== "timeframe_profile_comparison") return;
+  const profiles = new Map((result.profiles || []).map((profile) => [profile.id, profile]));
+  const test = result.calendar?.test || {};
+  const rows = (result.comparisons || []).map((row) => {
+    const metrics = row.heldout || {}, delta = row.baseline_delta || {}, costs = row.costs || {};
+    const profile = profiles.get(row.profile_id);
+    const profitFactor = metrics.profit_factor == null && metrics.profit_factor_status === "unbounded_no_losses" ? "∞ (no losing trades)" : number(metrics.profit_factor, 3);
+    const costText = `${number(costs.fee_bps, 2)} bps fee; ${number(costs.slippage_bps, 2)} bps slippage per fill. Funding: ${costs.funding_accounted ? "included" : "not included"}. Contract rules: ${costs.contract_rules_accounted ? "included" : "not included"}.`;
+    return `<tr><td><strong>${escapeHtml(profile?.label || row.profile_id)}</strong>${row.is_baseline ? '<span class="baseline-label">Baseline</span>' : ""}<div class="journal-meta">${escapeHtml(row.symbol)}</div><div class="journal-meta">Holding limit: ${number(row.holding_limit_hours, 1)}h</div></td>
+      <td>${number(metrics.trades, 0)}</td><td>${number(metrics.net_pnl, 2)}</td><td>${percent(metrics.total_return_percent, 2)}</td><td>${escapeHtml(profitFactor)}</td><td>${number(metrics.average_r_multiple, 3)}R</td><td>${percent(metrics.max_drawdown_percent, 2)}</td>
+      <td>${row.is_baseline ? "Baseline" : `${signedNumber(delta.net_pnl)} USDT<br>${signedNumber(delta.average_r_multiple, 3, "R")}<br><span class="journal-meta">Drawdown ${signedNumber(delta.max_drawdown_percent, 2, " pp")}</span>`}</td>
+      <td>${escapeHtml(row.gate?.status || "Not available")}<details><summary>Costs and gate limits</summary><p>${escapeHtml(costText)}</p><p>Recorded fees: ${number(metrics.fees_paid, 2)} USDT · funding P&amp;L: ${costs.funding_accounted ? number(metrics.funding_pnl, 2) : "Not modeled"}</p>${(row.gate?.limitations || []).map((line) => `<p>${escapeHtml(line)}</p>`).join("")}</details></td></tr>`;
+  }).join("");
+  container.innerHTML = `<section class="comparison-report"><h3>Profile comparison on the frozen test interval</h3>
+    <p class="muted">${escapeHtml(timestamp(test.start))} to ${escapeHtml(timestamp(test.end))} · Baseline: ${escapeHtml(profiles.get(result.baseline_profile)?.label || result.baseline_profile)}</p>
+    <div class="message warning">Exploratory comparison across multiple profiles. No winning profile is selected and this comparison does not establish live readiness. A profile chosen after inspecting these results needs new, untouched evaluation data.</div>
+    <div class="table-wrap"><table><thead><tr><th>Profile / market</th><th>Trades</th><th>Net P&amp;L (USDT)</th><th>Return</th><th>Profit factor</th><th>Average R</th><th>Max drawdown</th><th>Difference from baseline</th><th>Research gate</th></tr></thead><tbody>${rows || '<tr><td colspan="9">No comparison metrics were recorded.</td></tr>'}</tbody></table></div>
+    <p class="muted">Differences compare the same market with the recorded baseline. Drawdown differences use percentage points; a positive difference means a larger drawdown. Independent market studies are not a shared portfolio.</p>
+    ${(result.limitations || []).map((line) => `<p class="muted">${escapeHtml(line)}</p>`).join("")}</section>`;
 }
 async function runCampaign(event) {
   const button = event.target.closest("[data-campaign-run]");
   if (!button) return;
   button.disabled = true; clearError("journalError");
+  $("campaignComparison").classList.add("hidden");
   $("campaignResult").textContent = "Verifying frozen inputs and evaluating historical windows. This may take several minutes…";
   try {
     const result = await api(`/v1/research/campaigns/${encodeURIComponent(button.dataset.campaignRun)}/run`, { method: "POST" });
+    renderCampaignComparison(result);
     downloadJSON(result, `campaign-${result.campaign_id}.json`);
     $("campaignResult").textContent = "Recorded campaign result exported. Inspect each market's evidence and limitations; this result does not establish live readiness.";
     await refreshCampaigns();
@@ -542,7 +721,8 @@ function setDates() {
 function bootstrap() {
   setupTabs(); observeCharts(); setDates(); checkHealth();
   $("apiKey").value = localStorage.getItem("signalApiKey") || "";
-  $("apiKey").addEventListener("change", () => localStorage.setItem("signalApiKey", $("apiKey").value));
+  $("apiKey").addEventListener("change", () => { localStorage.setItem("signalApiKey", $("apiKey").value); refreshProfileCatalog(); });
+  setupProfiles();
   $("analyzeButton").addEventListener("click", analyzeMarket); $("scanButton").addEventListener("click", runScan);
   $("backtestButton").addEventListener("click", () => runBacktest(false)); $("validateButton").addEventListener("click", () => runBacktest(true));
   $("refreshJournalButton").addEventListener("click", refreshJournal);

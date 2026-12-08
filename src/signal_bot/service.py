@@ -18,6 +18,7 @@ import pandas as pd
 from .candle_cache import CandleCache, CandleKey
 from .engine import RegimeSignalEngine
 from .models import MarketSignal, SignalAction
+from .profiles import normalize_timeframes, resolve_profile
 from .runtime import (
     RequestDeadline,
     RequestDeadlineExceeded,
@@ -31,6 +32,7 @@ from .validation import (
     DataValidationError,
     drop_incomplete_candle,
     normalize_ccxt_ohlcv,
+    normalize_timeframe,
     prepare_ohlcv,
     timeframe_to_timedelta,
     validate_live_window,
@@ -267,22 +269,28 @@ class LiveMarketRequest:
     exchange_id: str
     market_type: str
     symbol: str
-    execution_timeframe: str
-    context_timeframes: tuple[str, ...] = ()
+    execution_timeframe: str | None = None
+    context_timeframes: tuple[str, ...] | None = None
     limit: int = 500
     closed_candles_only: bool = True
     maximum_staleness_bars: int = 3
+    profile_id: str | None = None
+
+    def __post_init__(self) -> None:
+        # A legacy direct live request with an explicit execution timeframe and
+        # omitted contexts remains single-timeframe. Named profiles fill their
+        # own omitted contexts, without treating dataclass defaults as inputs.
+        contexts = self.context_timeframes
+        if self.profile_id is None and self.execution_timeframe is not None and contexts is None:
+            contexts = ()
+        profile = resolve_profile(self.profile_id, self.execution_timeframe, contexts)
+        object.__setattr__(self, "execution_timeframe", profile["execution_timeframe"])
+        object.__setattr__(self, "context_timeframes", tuple(profile["context_timeframes"]))
+        object.__setattr__(self, "profile_id", profile["id"])
 
     @property
     def timeframes(self) -> tuple[str, ...]:
-        values = [self.execution_timeframe, *self.context_timeframes]
-        unique: list[str] = []
-        for value in values:
-            normalized = value.strip().lower()
-            timeframe_to_timedelta(normalized)
-            if normalized not in unique:
-                unique.append(normalized)
-        return tuple(unique)
+        return (self.execution_timeframe, *self.context_timeframes)
 
     def validate(self) -> None:
         if not self.exchange_id.strip():
@@ -524,6 +532,7 @@ class RegimeBotService:
         cutoff is fixed even when collection crosses a timeframe boundary.
         """
 
+        timeframe = normalize_timeframe(timeframe)
         duration = timeframe_to_timedelta(timeframe)
         duration_ms = int(duration.total_seconds() * 1000)
         now_ms = int(now.timestamp() * 1000)
@@ -531,7 +540,7 @@ class RegimeBotService:
         safety_rows = 3
         origin_ms = (
             int(pd.Timestamp("1970-01-05T00:00:00Z").timestamp() * 1000)
-            if timeframe.strip().lower().endswith("w")
+            if timeframe.endswith("w")
             else 0
         )
         current_open_ms = ((now_ms - origin_ms) // duration_ms) * duration_ms + origin_ms
@@ -644,6 +653,7 @@ class RegimeBotService:
             key_payload = {
                 "symbol": request.symbol, "exchange": request.exchange_id, "market_type": request.market_type,
                 "execution_timeframe": request.execution_timeframe,
+                "profile_id": request.profile_id,
                 "frames": fetched.metadata, "config": asdict(self.engine.config),
                 "equity": equity, "risk_percent": risk_percent,
                 "maximum_notional_multiple": maximum_notional_multiple,
@@ -694,6 +704,7 @@ def _utc_timestamp(value: datetime | pd.Timestamp) -> pd.Timestamp:
 
 
 def _expected_open_ms(timeframe: str, now: pd.Timestamp, *, closed: bool) -> int:
+    timeframe = normalize_timeframe(timeframe)
     duration_ms = int(timeframe_to_timedelta(timeframe).total_seconds() * 1000)
     now_ms = int(now.timestamp() * 1000)
     origin_ms = int(pd.Timestamp("1970-01-05T00:00:00Z").timestamp() * 1000) if timeframe.endswith("w") else 0
@@ -727,16 +738,4 @@ def _positive_float(value: Any) -> float | None:
 def parse_timeframes(
     value: str | Iterable[str],
 ) -> tuple[str, ...]:
-    if isinstance(value, str):
-        items = value.split(",")
-    else:
-        items = list(value)
-    normalized: list[str] = []
-    for item in items:
-        timeframe = str(item).strip().lower()
-        if not timeframe:
-            continue
-        timeframe_to_timedelta(timeframe)
-        if timeframe not in normalized:
-            normalized.append(timeframe)
-    return tuple(normalized)
+    return normalize_timeframes(value)

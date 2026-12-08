@@ -18,6 +18,11 @@ from .alerts import JsonlAlertSink
 from .campaigns import ResearchCampaigns
 from .candle_cache import CandleCache
 from .config import RegimeBotConfig
+from .decision_explanations import (
+    explain_decision,
+    explain_scan_report,
+    strategy_definition,
+)
 from .engine import RegimeSignalEngine
 from .evaluation import paper_evaluation
 from .futures_evidence import FundingEvidenceCollector, reconcile_funding_evidence
@@ -35,6 +40,12 @@ from .operations import MaintenanceWorker, market_access, paper_account
 from .outbox import AlertOutbox
 from .paper import PaperTracker
 from .paper_monitor import observe_paper_scan
+from .profiles import (
+    DEFAULT_PROFILE_ID,
+    profile_catalog,
+    resolve_profile,
+    timeframe_plan,
+)
 from .replay import ReplayStore
 from .research import ResearchService
 from .scanner import MarketScanner, ScanInProgressError, ScanRequest
@@ -42,10 +53,10 @@ from .service import (
     CCXTMarketDataClient,
     LiveMarketRequest,
     RegimeBotService,
-    parse_timeframes,
 )
 from .storage import SignalStore
 from .storage_maintenance import StorageMaintenance
+from .validation import normalize_timeframe
 from .venue import (
     DEFAULT_EXCHANGE_ID,
     DEFAULT_MARKET_TYPE,
@@ -117,7 +128,7 @@ def create_app(
 
     app = FastAPI(
         title="KuCoin Futures Signal Machine",
-        version="2.3.0",
+        version="2.4.0",
         lifespan=lifespan,
         description=(
             "KuCoin USDT-perpetual, signal-only market-regime analysis, "
@@ -190,7 +201,7 @@ def create_app(
             "storage_warnings": storage_health["warnings"],
             "maintenance": worker_health,
             "engine": "signal_bot",
-            "version": "2.3.0",
+            "version": "2.4.0",
             "minimum_bars": engine.config.minimum_bars,
             "database": active_store.path,
             "api_key_required": bool(configured_api_key),
@@ -200,13 +211,26 @@ def create_app(
             "settlement_currency": "USDT",
         }
 
+    @router.get("/strategy/profiles")
+    def strategy_profiles() -> dict[str, Any]:
+        return {"profiles": profile_catalog(active_config), "default_profile_id": DEFAULT_PROFILE_ID,
+                "strategy": strategy_definition(active_config)}
+
+    @router.post("/strategy/preview")
+    def strategy_preview(payload: dict[str, Any]) -> dict[str, Any]:
+        try:
+            return {**_profile_metadata(payload, active_config), "strategy": strategy_definition(active_config)}
+        except (ValueError, TypeError) as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
     @router.get("/live-signal", dependencies=[Depends(require_market_access)])
     def live_signal(
         symbol: str = Query(...),
         exchange: str = Query(DEFAULT_EXCHANGE_ID),
         market_type: str = Query(DEFAULT_MARKET_TYPE),
-        execution_timeframe: str = Query("15m"),
-        context_timeframes: str = Query("1h,4h"),
+        execution_timeframe: str | None = Query(None),
+        context_timeframes: str | None = Query(None),
+        profile_id: str | None = Query(None),
         limit: int = Query(KUCOIN_MAX_KLINE_LIMIT, ge=1, le=KUCOIN_MAX_KLINE_LIMIT),
         maximum_staleness_bars: int = Query(3, ge=0, le=100),
         equity: float = Query(10_000.0, gt=0),
@@ -222,6 +246,7 @@ def create_app(
                     "symbol": symbol,
                     "execution_timeframe": execution_timeframe,
                     "context_timeframes": context_timeframes,
+                    "profile_id": profile_id,
                     "limit": limit,
                     "maximum_staleness_bars": maximum_staleness_bars,
                     "include_open_candle": include_open_candle,
@@ -238,7 +263,10 @@ def create_app(
                 exchange_id=request.exchange_id,
                 market_type=request.market_type,
             )
-            return to_dict(signal)
+            value = to_dict(signal)
+            selection = _profile_metadata(vars(request), active_config)
+            return {**value, "timeframe_profile": selection,
+                    "decision_explanation": explain_decision(value, active_config, selection["profile"]["timeframes"])}
         except Exception as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
 
@@ -285,6 +313,9 @@ def create_app(
                 "candles": _frame_records(prepared.tail(chart_bars)),
                 "exchange_id": request.exchange_id,
                 "market_type": request.market_type,
+                "timeframe_profile": _profile_metadata(vars(request), active_config),
+                "decision_explanation": explain_decision(to_dict(signal), active_config,
+                                                         [request.execution_timeframe, *request.context_timeframes]),
             }
         except Exception as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
@@ -300,7 +331,7 @@ def create_app(
                     "frames must be a non-empty timeframe-to-candles object."
                 )
             frames = {
-                str(timeframe).strip().lower(): pd.DataFrame(candles)
+                str(timeframe): pd.DataFrame(candles)
                 for timeframe, candles in raw_frames.items()
             }
             signal = engine.analyze(
@@ -313,7 +344,14 @@ def create_app(
                     payload.get("maximum_notional_multiple")
                 ),
             )
-            return to_dict(signal)
+            normalized_execution = normalize_timeframe(execution_timeframe)
+            profile = _profile_metadata({"profile_id": payload.get("profile_id", "custom"),
+                                         "execution_timeframe": normalized_execution,
+                                         "context_timeframes": [name for name in frames
+                                                                if normalize_timeframe(name) != normalized_execution]}, active_config)
+            value = to_dict(signal)
+            return {**value, "timeframe_profile": profile,
+                    "decision_explanation": explain_decision(value, active_config, profile["profile"]["timeframes"])}
         except Exception as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
 
@@ -347,7 +385,7 @@ def create_app(
                 str(payload.get("exchange_id", DEFAULT_EXCHANGE_ID)),
                 str(payload.get("market_type", DEFAULT_MARKET_TYPE)),
             )
-            timeframe = str(payload["timeframe"]).lower()
+            timeframe = normalize_timeframe(payload["timeframe"])
             _, result = active_history.download(
                 HistoryRequest(
                     exchange_id=exchange_id,
@@ -375,7 +413,8 @@ def create_app(
         try:
             futures_inputs = parse_futures_inputs(payload.get("futures_inputs"))
             frames, datasets = _download_frames(active_history, payload)
-            execution = str(payload.get("execution_timeframe", "15m")).lower()
+            selection = _profile_metadata(payload, active_config)
+            execution = selection["profile"]["execution_timeframe"]
             result = research.backtest(
                 symbol=normalize_symbol(str(payload["symbol"])),
                 frames=frames,
@@ -395,6 +434,7 @@ def create_app(
                 "exchange_id": DEFAULT_EXCHANGE_ID,
                 "market_type": DEFAULT_MARKET_TYPE,
                 "symbol": normalize_symbol(str(payload["symbol"])),
+                "timeframe_profile": selection,
             }
             run_id = active_store.record_backtest(
                 request=request_payload,
@@ -408,6 +448,7 @@ def create_app(
                 },
                 "result": to_dict(result),
                 "diagnostics": diagnostics,
+                "timeframe_profile": selection,
             }
         except Exception as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
@@ -417,7 +458,8 @@ def create_app(
         try:
             futures_inputs = parse_futures_inputs(payload.get("futures_inputs"))
             frames, datasets = _download_frames(active_history, payload)
-            execution = str(payload.get("execution_timeframe", "15m")).lower()
+            selection = _profile_metadata(payload, active_config)
+            execution = selection["profile"]["execution_timeframe"]
             validation = research.full_validation(
                 symbol=normalize_symbol(str(payload["symbol"])),
                 frames=frames,
@@ -439,6 +481,7 @@ def create_app(
                 "exchange_id": DEFAULT_EXCHANGE_ID,
                 "market_type": DEFAULT_MARKET_TYPE,
                 "symbol": normalize_symbol(str(payload["symbol"])),
+                "timeframe_profile": selection,
             }
             run_id = active_store.record_backtest(
                 request=request_payload,
@@ -451,6 +494,7 @@ def create_app(
                     for timeframe, item in datasets.items()
                 },
                 "validation": validation,
+                "timeframe_profile": selection,
             }
         except Exception as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
@@ -562,7 +606,7 @@ def create_app(
     def storage_backup(payload: dict[str, Any]) -> dict[str, Any]:
         try:
             result = maintenance.backup(reason=str(payload.get("reason", "manual")))
-            return {**result, "restore_verification": maintenance.verify_backup(result["path"], verify_replays=True)}
+            return {**result, "restore_verification": maintenance.verify_isolated_restore(result["path"], verify_replays=True)}
         except Exception as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
 
@@ -734,7 +778,8 @@ def create_app(
     def journal_scans(
         limit: int = Query(20, ge=1, le=500),
     ) -> dict[str, Any]:
-        return {"items": active_store.recent_scans(limit=limit)}
+        return {"items": [{**row, "result": explain_scan_report(row["result"])}
+                          for row in active_store.recent_scans(limit=limit)]}
 
     @router.get("/datasets")
     def datasets(limit: int = Query(500, ge=1, le=5000)) -> dict[str, Any]:
@@ -749,14 +794,22 @@ def _asset(name: str) -> str:
     return resource.read_text(encoding="utf-8")
 
 
+def _profile_metadata(payload: dict[str, Any], config: RegimeBotConfig) -> dict[str, Any]:
+    profile = resolve_profile(payload.get("profile_id"), payload.get("execution_timeframe"),
+                              payload.get("context_timeframes"))
+    return {"profile": profile, "plan": timeframe_plan(profile["execution_timeframe"],
+                                                      profile["context_timeframes"], config)}
+
+
 def _scan_payload(payload: dict[str, Any]) -> ScanRequest:
     exchange, market = enforce_venue(str(payload.get("exchange_id", DEFAULT_EXCHANGE_ID)),
                                      str(payload.get("market_type", DEFAULT_MARKET_TYPE)))
     symbols = normalize_symbols(_string_tuple(payload.get("symbols")))
+    profile = resolve_profile(payload.get("profile_id"), payload.get("execution_timeframe"), payload.get("context_timeframes"))
     return ScanRequest(exchange_id=exchange, market_type=market,
                        symbols=symbols, auto_universe=bool(payload.get("auto_universe", not symbols)),
-                       execution_timeframe=str(payload.get("execution_timeframe", "15m")).lower(),
-                       context_timeframes=_string_tuple(payload.get("context_timeframes", ("1h", "4h"))),
+                       execution_timeframe=profile["execution_timeframe"], profile_id=profile["id"],
+                       context_timeframes=tuple(profile["context_timeframes"]),
                        quote_currencies=normalize_quote_currencies(_string_tuple(payload.get("quote_currencies", DEFAULT_QUOTE_CURRENCIES))),
                        max_markets=int(payload.get("max_markets", 20)), minimum_quote_volume=float(payload.get("minimum_quote_volume", 1000000)),
                        maximum_spread_bps=_optional_float(payload, "maximum_spread_bps", default=25),
@@ -774,20 +827,14 @@ def _live_request(payload: dict[str, Any]) -> LiveMarketRequest:
         str(payload.get("exchange_id", DEFAULT_EXCHANGE_ID)),
         str(payload.get("market_type", DEFAULT_MARKET_TYPE)),
     )
-    execution = str(payload.get("execution_timeframe", "15m")).strip().lower()
-    contexts = tuple(
-        value
-        for value in parse_timeframes(
-            payload.get("context_timeframes", "1h,4h")
-        )
-        if value != execution
-    )
+    profile = resolve_profile(payload.get("profile_id"), payload.get("execution_timeframe"), payload.get("context_timeframes"))
     return LiveMarketRequest(
         exchange_id=exchange_id,
         market_type=market_type,
         symbol=normalize_symbol(str(payload["symbol"])),
-        execution_timeframe=execution,
-        context_timeframes=contexts,
+        execution_timeframe=profile["execution_timeframe"],
+        context_timeframes=tuple(profile["context_timeframes"]),
+        profile_id=profile["id"],
         limit=validate_kline_limit(
             payload.get("limit", KUCOIN_MAX_KLINE_LIMIT)
         ),
@@ -806,11 +853,8 @@ def _download_frames(
         str(payload.get("exchange_id", DEFAULT_EXCHANGE_ID)),
         str(payload.get("market_type", DEFAULT_MARKET_TYPE)),
     )
-    execution = str(payload.get("execution_timeframe", "15m")).lower()
-    contexts = _string_tuple(
-        payload.get("context_timeframes", ("1h", "4h"))
-    )
-    timeframes = tuple(dict.fromkeys((execution, *contexts)))
+    profile = resolve_profile(payload.get("profile_id"), payload.get("execution_timeframe"), payload.get("context_timeframes"))
+    timeframes = tuple(profile["timeframes"])
     return history.download_bundle(
         exchange_id=exchange_id,
         market_type=market_type,

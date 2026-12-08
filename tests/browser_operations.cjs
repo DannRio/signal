@@ -27,7 +27,7 @@ const path=require('node:path');
   monitor:{state:running?'running':'stopped',running,heartbeat_at:stamp,last_success_at:stamp,last_quote_at:stamp,scan_count:12,last_error:unsafe},
   storage:{status:'degraded',database:{physical_bytes:1048576,free_space_bytes:20*1024**3,journal_mode:'wal',synchronous:'FULL'},
    scans:{count:12,oldest_retained_at:stamp,retention_backlog:false},backup_due:!backedUp,
-   last_successful_backup:backedUp?{created_at:stamp}:null,last_verified_restore:backedUp?{verified_at:stamp}:null,
+   last_successful_backup:backedUp?{created_at:stamp}:null,last_verified_restore:backedUp?{verified:true,verified_at:stamp,restored_to:'C:\\isolated-restore.sqlite3',protected_records_match:true}:{verified:true,verified_at:stamp,restored_to:null,protected_records_match:true},
    runtime:{version:'3.53.1'},warnings:[{code:'fixture',message:unsafe}]},
   maintenance:{local_error:null,last_record:null},alerts:{counts:{retry:1,expired:2},pending:1},execution_enabled:false};}
  await page.route('**/v1/operations/status',route=>route.fulfill({json:status()}));
@@ -35,7 +35,7 @@ const path=require('node:path');
  await page.route('**/v1/monitor/stop',async route=>{running=false;await route.fulfill({json:status().monitor});});
  await page.route('**/v1/monitor/readiness?*',route=>route.fulfill({json:{status:'unproven',ready:false,actuals:{healthy_recorded_days:0,minute_coverage_percent:0},checks:{recorded_healthy_duration:false,isolated_restore_and_replay_verified:false}}}));
  await page.route('**/v1/storage/maintain',route=>route.fulfill({json:{pruned_reports:250,status:status().storage}}));
- await page.route('**/v1/storage/backup',async route=>{backedUp=true;await route.fulfill({json:{path:'C:\\Trading\\Signal\\signal\\data\\verified.db',restore_verification:{verified:true}}});});
+ await page.route('**/v1/storage/backup',async route=>{backedUp=true;await route.fulfill({json:{path:'C:\\Trading\\Signal\\signal\\data\\verified.db',restore_verification:{verified:true,restored_to:'C:\\isolated-restore.sqlite3',protected_records_match:true,replays:{checked:0,remaining_unchecked:0}}}});});
  await page.route('**/v1/research/funding/reconcile',async route=>{
   assert.deepEqual(route.request().postDataJSON(),{rate_collection:{fixture:true}});
   await route.fulfill({json:{complete:false,status:'incomplete',diagnostics:[{code:'marks_missing',message:unsafe}],futures_inputs:null}});
@@ -51,6 +51,7 @@ const path=require('node:path');
  await page.waitForFunction(()=>document.getElementById('monitorStatus').textContent.includes('stopped'));
  assert.match(await page.locator('#healthBadge').textContent(),/Web online/);
  assert.match(await page.locator('#storageStatus').textContent(),/1 MiB/);
+ assert.match(await page.locator('#storageDetails').textContent(),/Backup checked only; no isolated restore/);
  assert.equal(await page.locator('#storageWarnings img,#monitorDetails img').count(),0);
  assert.equal(await page.locator('#stopMonitorButton').isDisabled(),true);
  await page.click('#assessReadinessButton');
@@ -69,6 +70,9 @@ const path=require('node:path');
  await page.waitForFunction(()=>document.getElementById('storageResult').textContent.includes('250'));
  await page.click('#backupStorageButton');
  await page.waitForFunction(()=>document.getElementById('storageResult').textContent.includes('Backup verified:'));
+ assert.match(await page.locator('#storageResult').textContent(),/No pinned replays were checked/);
+ await page.waitForFunction(()=>!document.getElementById('storageDetails').textContent.includes('Backup checked only'));
+ assert.doesNotMatch(await page.locator('#storageDetails').textContent(),/Backup checked only/);
  assert.equal(await page.locator('#operationsError').isVisible(),false);
  await page.locator('#fundingReconcileFile').setInputFiles({name:'funding.json',mimeType:'application/json',buffer:Buffer.from(JSON.stringify({rate_collection:{fixture:true}}))});
  const fundingDownload=page.waitForEvent('download');
