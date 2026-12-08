@@ -28,10 +28,18 @@ import pandas as pd
 from .config import RegimeBotConfig
 from .futures_research import parse_futures_inputs
 from .monitoring import MonitorLease
+from .profile_research import (
+    MAX_COMPARISON_STUDIES,
+    PROFILE_COMPARISON_MODE,
+    compare_asset,
+    comparison_plan,
+    comparison_report,
+    validate_comparison_asset,
+)
 from .replay import canonical_json, frame_records
 from .research import ResearchService, ValidationThresholds, _prepare_research_frames
 from .storage import SignalStore
-from .validation import prepare_ohlcv, timeframe_to_timedelta
+from .validation import ensure_unique_timeframes, normalize_timeframe, prepare_ohlcv
 from .venue import DEFAULT_EXCHANGE_ID, DEFAULT_MARKET_TYPE, normalize_symbol
 
 MAX_INPUT_BYTES = 256 * 1024**2
@@ -111,17 +119,26 @@ class ResearchCampaigns:
         """
         allowed = {"name", "datasets", "futures_inputs", "execution_timeframe", "starting_equity",
                    "risk_percent", "maximum_notional_multiple", "monte_carlo_simulations", "window_bars",
-                   "prior_inspection", "universe_source", "thresholds", "notes"}
+                   "prior_inspection", "universe_source", "thresholds", "notes", "mode"}
+        comparison_fields = {"profiles", "baseline_profile", "calendar", "comparison_purpose", "prior_trials"}
+        comparison = isinstance(spec, dict) and spec.get("mode") == PROFILE_COMPARISON_MODE
+        if comparison:
+            allowed |= comparison_fields
         if not isinstance(spec, dict) or set(spec) - allowed:
             raise ValueError("Campaign specification contains unsupported fields.")
+        if spec.get("mode", "single_profile_validation") not in {"single_profile_validation", PROFILE_COMPARISON_MODE}:
+            raise ValueError("Unsupported research campaign mode.")
         active_config = config or RegimeBotConfig()
         active_config.validate()
+        plan = comparison_plan(spec, active_config) if comparison else None
         name = str(spec.get("name", "")).strip()
         if not name or len(name) > 160:
             raise ValueError("Campaign name must contain 1 to 160 characters.")
         datasets = spec.get("datasets")
         if not isinstance(datasets, dict) or not datasets or len(datasets) > 100:
             raise ValueError("Provide local datasets for 1 to 100 explicitly selected markets.")
+        if plan is not None and len(datasets) * len(plan["profiles"]) > MAX_COMPARISON_STUDIES:
+            raise ValueError(f"A profile comparison supports at most {MAX_COMPARISON_STUDIES} declared market/profile studies; use a smaller fixed experiment.")
         evidence_paths = spec.get("futures_inputs", {})
         if not isinstance(evidence_paths, dict):
             raise ValueError("futures_inputs must map markets to local evidence files.")
@@ -132,8 +149,7 @@ class ResearchCampaigns:
             if canonical in normalized_evidence or canonical not in selected_symbols:
                 raise ValueError("Futures evidence contains a duplicate or unused market.")
             normalized_evidence[canonical] = path
-        execution = str(spec.get("execution_timeframe", "15m")).lower()
-        timeframe_to_timedelta(execution)
+        execution = normalize_timeframe(spec.get("execution_timeframe", "15m"))
         simulations = spec.get("monte_carlo_simulations", 2000)
         if isinstance(simulations, bool) or not isinstance(simulations, int) or not 100 <= simulations <= 10000:
             raise ValueError("monte_carlo_simulations must be from 100 through 10000.")
@@ -148,6 +164,8 @@ class ResearchCampaigns:
         options = {"execution_timeframe": execution, "starting_equity": spec.get("starting_equity", 10000.0),
                    "risk_percent": spec.get("risk_percent"), "maximum_notional_multiple": spec.get("maximum_notional_multiple"),
                    "allow_short": True}
+        if comparison:
+            del options["execution_timeframe"]
         for key in ("starting_equity", "risk_percent", "maximum_notional_multiple"):
             value = options[key]
             if value is not None and (isinstance(value, bool) or not isinstance(value, (int, float))
@@ -164,11 +182,14 @@ class ResearchCampaigns:
                 canonical = normalize_symbol(symbol)
                 if canonical in assets:
                     raise ValueError("Duplicate canonical market in campaign.")
-                if not isinstance(paths, dict) or not 1 <= len(paths) <= 8 or execution not in paths:
+                if not isinstance(paths, dict) or not 1 <= len(paths) <= 8:
+                    raise ValueError(f"{canonical} requires one to eight timeframe CSVs.")
+                ensure_unique_timeframes(paths)
+                paths = {normalize_timeframe(timeframe): value for timeframe, value in paths.items()}
+                if execution not in paths:
                     raise ValueError(f"{canonical} requires its execution-timeframe CSV.")
                 frames, metadata, raw_frames, sources = {}, {}, {}, {}
                 for timeframe, value in sorted(paths.items()):
-                    timeframe_to_timedelta(timeframe)
                     path = Path(value).expanduser().resolve()
                     if not path.is_file() or path.stat().st_size > MAX_INPUT_BYTES:
                         raise ValueError("Dataset must be an existing local CSV smaller than 256 MiB.")
@@ -177,7 +198,7 @@ class ResearchCampaigns:
                     if len(raw_bytes) > MAX_INPUT_BYTES:
                         raise ValueError("Dataset grew beyond the 256 MiB campaign limit while reading.")
                     raw_frames[timeframe] = pd.read_csv(io.BytesIO(raw_bytes), float_precision="round_trip")
-                    sources[timeframe.strip().lower()] = (path, _hash(raw_bytes))
+                    sources[timeframe] = (path, _hash(raw_bytes))
                 normalized, data_quality = _prepare_research_frames(raw_frames, minimum_bars=active_config.minimum_bars)
                 for timeframe, frame in sorted(normalized.items()):
                     path, source_hash = sources[timeframe]
@@ -195,6 +216,9 @@ class ResearchCampaigns:
                     evidence = parse_futures_inputs(json.loads(evidence_bytes))
                 if evidence and evidence.contract_spec.symbol != canonical:
                     raise ValueError("Futures evidence belongs to another symbol.")
+                coverage = validate_comparison_asset(
+                    normalized, symbol=canonical, plan=plan, config=active_config, futures_inputs=evidence,
+                ) if plan is not None else None
                 body = canonical_json({"symbol": canonical, "frames": frames,
                                        "futures_inputs": evidence.to_dict() if evidence else None}).encode()
                 if len(body) > MAX_INPUT_BYTES:
@@ -203,6 +227,8 @@ class ResearchCampaigns:
                 _write(staging / filename, gzip.compress(body, mtime=0))
                 assets[canonical] = {"file": filename, "sha256": _hash(body), "bytes": len(body),
                                      "datasets": metadata, "data_quality": data_quality, "funding_evidence_supplied": evidence is not None}
+                if coverage is not None:
+                    assets[canonical]["comparison_coverage"] = coverage
             manifest = {"schema_version": 1, "campaign_id": campaign_id, "name": name, "frozen_at": now,
                         "exchange_id": DEFAULT_EXCHANGE_ID, "market_type": DEFAULT_MARKET_TYPE,
                         "strategy": asdict(active_config), "thresholds": asdict(thresholds), "options": options,
@@ -212,6 +238,9 @@ class ResearchCampaigns:
                         "prior_inspection": inspected, "universe_source": str(spec.get("universe_source", "explicit_fixed_watchlist")),
                         "point_in_time_universe_verified": False, "notes": str(spec.get("notes", "")),
                         "code": code_identity(), "assets": assets}
+            if plan is not None:
+                manifest.update(schema_version=2, mode=PROFILE_COMPARISON_MODE, comparison=plan)
+                del manifest["rolling"]
             encoded = canonical_json(manifest).encode()
             _write(staging / "manifest.json", encoded)
             os.replace(staging, destination)
@@ -282,8 +311,15 @@ class ResearchCampaigns:
         if not 1 <= limit <= 500:
             raise ValueError("limit must be from 1 through 500.")
         with self.store._connection() as connection:
-            return [dict(row) for row in connection.execute(
-                "SELECT campaign_id,created_at,name,status,updated_at,manifest_sha256,result_sha256,error FROM research_campaigns ORDER BY created_at DESC LIMIT ?", (limit,))]
+            rows = [dict(row) for row in connection.execute(
+                "SELECT campaign_id,created_at,name,status,updated_at,manifest_sha256,result_sha256,error,manifest_json FROM research_campaigns ORDER BY created_at DESC LIMIT ?", (limit,))]
+        for row in rows:
+            manifest = json.loads(row.pop("manifest_json"))
+            row["mode"] = manifest.get("mode", "single_profile_validation")
+            if row["mode"] == PROFILE_COMPARISON_MODE:
+                row["profiles"] = [profile["id"] for profile in manifest["comparison"]["profiles"]]
+                row["baseline_profile"] = manifest["comparison"]["baseline_profile"]
+        return rows
 
     def run(self, campaign_id: str) -> dict[str, Any]:
         record = self.get(campaign_id)
@@ -324,21 +360,32 @@ class ResearchCampaigns:
             research = ResearchService(RegimeBotConfig.from_dict(manifest["strategy"]),
                                        thresholds=ValidationThresholds(**manifest["thresholds"]))
             results = {}
-            for symbol, asset in manifest["assets"].items():
+
+            def assert_owned() -> None:
                 lease.assert_current()
                 if lost.is_set():
                     raise RuntimeError("Research ownership could not be renewed; publication stopped.")
+
+            for symbol, asset in manifest["assets"].items():
+                assert_owned()
                 with gzip.GzipFile(fileobj=io.BytesIO(self._file(record, asset["file"])), mode="rb") as handle:
                     raw = handle.read(MAX_INPUT_BYTES + 1)
                 if len(raw) != asset["bytes"] or len(raw) > MAX_INPUT_BYTES or _hash(raw) != asset["sha256"]:
                     raise ValueError(f"Frozen dataset integrity check failed for {symbol}.")
                 inputs = json.loads(raw)
                 frames = {key: prepare_ohlcv(pd.DataFrame(value)) for key, value in inputs["frames"].items()}
+                if manifest.get("mode") == PROFILE_COMPARISON_MODE:
+                    results[symbol] = compare_asset(
+                        symbol=symbol, frames=frames, futures_inputs=inputs["futures_inputs"],
+                        manifest=manifest, research=research, assert_owned=assert_owned,
+                    )
+                    continue
                 options = {**manifest["options"], "symbol": symbol, "frames": frames, "futures_inputs": inputs["futures_inputs"]}
                 validation = research.full_validation(**options, monte_carlo_simulations=manifest["monte_carlo_simulations"])
                 rolling = research.walk_forward(**options, window_bars=manifest["rolling"]["window_bars"],
                                                  step_bars=manifest["rolling"]["step_bars"])
                 results[symbol] = {"validation": validation, "rolling": rolling}
+            assert_owned()
             result = {"campaign_id": campaign_id, "manifest_sha256": record["manifest_sha256"],
                       "completed_at": datetime.now(UTC).isoformat(), "assets": results,
                       "scope": "separate_fixed_watchlist_asset_studies", "shared_portfolio_simulated": False,
@@ -348,6 +395,11 @@ class ResearchCampaigns:
                                       "Each market is evaluated with its own capital; returns must not be summed as a portfolio.",
                                       "Frozen inputs cannot prove that a period was unseen or prevent selection across prior trials.",
                                       "Funding and contract-rule coverage remain conditional on supplied evidence."]}
+            if manifest.get("mode") == PROFILE_COMPARISON_MODE:
+                result = {
+                    "campaign_id": campaign_id, "manifest_sha256": record["manifest_sha256"],
+                    "completed_at": datetime.now(UTC).isoformat(), **comparison_report(manifest, results),
+                }
             encoded = canonical_json(result).encode()
             with _transaction(self.store) as connection:
                 lease._assert_connection(connection)

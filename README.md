@@ -19,6 +19,9 @@ Default backtests retain a conservative 10 bps fee estimate per side and 5 bps s
 
 ## Major capabilities
 
+- Explicit baseline, 30m, daily-context and weekly-context profiles with actual weights, history requirements and holding periods
+- Recorded decision-stage explanations distinguishing candle signals from quote/contract-qualified candidates
+- Frozen profile comparisons on identical markets and train/validation/test dates, with exploratory selection disclosures
 - Multi-timeframe regimes: strong bullish, bullish, range, transition, bearish, and strong bearish
 - Decisions: `LONG`, `SHORT`, `WATCH_LONG`, `WATCH_SHORT`, and `NO_TRADE`
 - Breakout and pullback-continuation confirmation
@@ -40,23 +43,32 @@ Default backtests retain a conservative 10 bps fee estimate per side and 5 bps s
 - Bounded scan retention, compact metrics, sampled archives and verified online SQLite backups
 - Frozen research campaigns with dependency identities, protected input blobs and block-bootstrap uncertainty
 - Local browser dashboard with price chart, signal explanation, scanner, backtest charts, trade ledger, and journal
-- FastAPI endpoints, Docker support, and automated Windows/Ubuntu CI on Python 3.11 and 3.12
+- FastAPI endpoints, Docker support, and automated Windows/Ubuntu CI on Python 3.11, 3.12 and 3.15
 
 ## Windows setup without PowerShell activation
 
-```bat
-cd /d C:\Trading\Signal\signal
+Use **PowerShell** and the virtual environment's Python directly. For an existing
+installation, use the backup-first [update instructions](docs/PRODUCTION_READINESS.md#windows-update-and-first-run).
+For a new environment with Python 3.15 installed:
 
-py -3.12 -m venv .venv
-.venv\Scripts\python.exe -m pip install --upgrade pip
-.venv\Scripts\python.exe -m pip install -e ".[dev]"
-.venv\Scripts\python.exe -m pytest -q
+```powershell
+Set-Location 'C:\Trading\Signal\signal'
+py -3.15 -m venv .venv
+& '.\.venv\Scripts\python.exe' -m pip install --upgrade pip
+& '.\.venv\Scripts\python.exe' -m pip install -e '.[dev]'
+& '.\.venv\Scripts\python.exe' -m pytest -q
+& '.\.venv\Scripts\python.exe' -m signal_bot.launcher storage-status
 ```
+
+Check the reported SQLite runtime as well as Python. The SQLite WAL-reset fix
+requires 3.51.3 or newer, or an explicitly verified fixed 3.50.7/3.44.6 branch;
+package installation alone does not upgrade the SQLite library bundled in Python.
+See the [SQLite WAL advisory](https://sqlite.org/wal.html#walresetbug).
 
 ## Start the real dashboard
 
-```bat
-.venv\Scripts\python.exe -m signal_bot.launcher dashboard
+```powershell
+& '.\.venv\Scripts\python.exe' -m signal_bot.launcher dashboard
 ```
 
 Open:
@@ -75,14 +87,38 @@ The dashboard has six sections:
 6. **Operations** — managed monitor controls, persisted health, storage usage, verified recovery and alert delivery status.
 
 Commands below use installed console commands. Without activating the virtual environment,
-replace `signal-machine` with `.venv\Scripts\python.exe -m signal_bot.launcher` and
-`signal-bot` with `.venv\Scripts\python.exe -m signal_bot.cli`.
+replace `signal-machine` with `& '.\.venv\Scripts\python.exe' -m signal_bot.launcher` and
+`signal-bot` with `& '.\.venv\Scripts\python.exe' -m signal_bot.cli` in PowerShell.
 
 The developer API documentation remains available at:
 
 ```text
 http://127.0.0.1:8081/docs
 ```
+
+## Timeframe profiles and decision explanations
+
+The baseline remains **15m execution with 1h and 4h context**. Changing to 30m,
+adding daily context, or adding weekly context is a separately labeled experiment.
+The dashboard previews each selection's actual weights, minimum closed history,
+highest-context veto and maximum holding duration. Manual timeframe edits select
+Custom; contradictory named-profile inputs are rejected.
+
+```powershell
+& '.\.venv\Scripts\python.exe' -m signal_bot.launcher profiles
+& '.\.venv\Scripts\python.exe' -m signal_bot.launcher profiles --profile intraday_30m
+& '.\.venv\Scripts\python.exe' -m signal_bot.launcher scan --profile intraday_15m --symbols 'BTC/USDT:USDT,ETH/USDT:USDT'
+```
+
+Each decision explains its recorded data, regime, agreement, setup, risk and
+execution qualification stages. A Live Signal LONG/SHORT remains candle analysis;
+it is not labeled an executable scanner candidate. Expired recorded qualifications
+are not refreshed by opening their explanation. Scores are not win probabilities.
+
+Use the [profile comparison guide](docs/TIMEFRAME_PROFILES.md) and
+`examples/profile-comparison.json` to compare profiles on common markets and fixed
+calendar windows. A comparison is exploratory and does not automatically promote
+the best backtest into a deployed strategy.
 
 ## Live signal from PowerShell
 

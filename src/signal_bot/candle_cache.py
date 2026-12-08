@@ -19,6 +19,7 @@ from .validation import (
     REQUIRED_COLUMNS,
     DataValidationError,
     normalize_ccxt_ohlcv,
+    normalize_timeframe,
     prepare_ohlcv,
     timeframe_to_timedelta,
     validate_live_window,
@@ -35,7 +36,7 @@ class CandleKey:
     def __post_init__(self) -> None:
         if any(not isinstance(value, str) or not value.strip() for value in self.values):
             raise ValueError("Candle cache key fields must be nonempty strings.")
-        timeframe_to_timedelta(self.timeframe)
+        object.__setattr__(self, "timeframe", normalize_timeframe(self.timeframe))
 
     @property
     def values(self) -> tuple[str, str, str, str]:

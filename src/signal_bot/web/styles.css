@@ -138,6 +138,36 @@ canvas { width: 100%; display: block; border-radius: 8px; }
 .message.error { color: #ffd8dc; background: rgba(255,111,125,.10); border-color: rgba(255,111,125,.5); }
 .message.warning { color: #ffe7ba; background: rgba(246,189,96,.08); border-color: rgba(246,189,96,.4); }
 .message.info { color: #cce4ff; background: rgba(78,161,255,.08); border-color: rgba(78,161,255,.4); }
+.profile-card { border: 1px solid var(--border); border-radius: 12px; background: rgba(8,18,34,.5); padding: 16px; margin: 15px 0; min-width: 0; }
+.profile-card h3 { margin-bottom: 9px; }
+.profile-heading { display: flex; flex-wrap: wrap; align-items: center; gap: 9px; }
+.profile-heading p { margin: 0; }
+.profile-card details { margin-top: 12px; }
+.profile-card summary { color: var(--blue-2); }
+.profile-card .message { margin-bottom: 0; }
+.profile-card table { min-width: 480px; }
+.profile-facts { margin-top: 13px; }
+.profile-facts p { margin: 7px 0; line-height: 1.5; }
+.badge.caution { color: var(--amber); border-color: rgba(246,189,96,.4); background: rgba(246,189,96,.08); }
+.decision-summary { margin: 0 0 14px; line-height: 1.5; }
+.decision-stages { display: grid; grid-template-columns: repeat(auto-fit,minmax(min(100%,240px),1fr)); gap: 10px; }
+.decision-stage { background: #0c1728; border: 1px solid var(--border); border-left: 3px solid var(--muted); border-radius: 9px; padding: 12px; min-width: 0; }
+.decision-stage.stage-passed { border-left-color: var(--green); }
+.decision-stage.stage-blocked, .decision-stage.stage-failed { border-left-color: var(--red); }
+.decision-stage.stage-watch, .decision-stage.stage-unchecked, .decision-stage.stage-unavailable { border-left-color: var(--amber); }
+.decision-stage h4 { margin: 0 0 7px; display: flex; justify-content: space-between; flex-wrap: wrap; gap: 8px; font-size: .86rem; }
+.decision-stage h4 span { color: var(--muted); font-weight: 500; }
+.decision-stage p, .decision-stage ul { margin: 7px 0 0; font-size: .8rem; line-height: 1.5; overflow-wrap: anywhere; }
+.decision-stage ul { padding-left: 18px; }
+.decision-stage li + li { margin-top: 5px; }
+.decision-metric { color: var(--muted); }
+.scan-detail .decision-stages { display: block; }
+.scan-detail .decision-stage { margin-top: 8px; }
+.comparison-report { margin-top: 20px; }
+.comparison-report .table-wrap { margin-top: 12px; }
+.comparison-report td { vertical-align: top; }
+.comparison-report p { overflow-wrap: anywhere; }
+.comparison-report .baseline-label { color: var(--blue-2); font-size: .73rem; display: block; margin-top: 3px; }
 .loading { padding: 14px; color: var(--blue-2); border-left: 3px solid var(--blue); background: rgba(78,161,255,.06); margin: 14px 0; }
 .hidden { display: none !important; }
 .muted { color: var(--muted); }
@@ -154,7 +184,8 @@ tr:hover td { background: rgba(255,255,255,.025); }
 .action-short, .negative-text { color: var(--red); font-weight: 800; }
 .action-watch_long, .action-watch_short { color: var(--amber); font-weight: 800; }
 .action-no_trade { color: var(--muted); font-weight: 800; }
-.key-value { display: grid; grid-template-columns: 1fr auto; gap: 9px 16px; }
+.key-value { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.35fr); gap: 9px 16px; align-items: start; }
+.key-value > div { min-width: 0; overflow-wrap: anywhere; }
 .key-value div:nth-child(odd) { color: var(--muted); }
 .gate-check { display: grid; grid-template-columns: 24px 1fr auto; gap: 9px; align-items: center; padding: 8px 0; border-bottom: 1px solid rgba(255,255,255,.06); }
 .gate-pass { color: var(--green); }.gate-fail { color: var(--red); }
@@ -170,6 +201,7 @@ footer { color: var(--muted); text-align: center; padding: 25px 15px 45px; font-
   .button-group { width: 100%; }
   .button-group button { flex: 1; }
   .span-2 { grid-column: span 1; }
+  button.primary, button.secondary { white-space: normal; }
 }
 
 .scan-detail { width: clamp(240px, 22vw, 320px); white-space: normal; overflow-wrap: anywhere; }
@@ -183,3 +215,5 @@ button:disabled { opacity: .55; cursor: wait; }
 .key-value strong, .journal-meta, #storageResult, #fundingResult, #campaignResult {
   overflow-wrap: anywhere;
 }
+.profile-card, .decision-explanation, .comparison-report, .form-grid > label, .content-card { min-width: 0; }
+.profile-card, .decision-explanation, .comparison-report, .decision-summary { overflow-wrap: anywhere; }

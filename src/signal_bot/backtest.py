@@ -41,7 +41,7 @@ from .trade_policy import (
     on_bar,
     targets_from_entry,
 )
-from .validation import prepare_ohlcv, timeframe_to_timedelta
+from .validation import normalize_timeframe, prepare_ohlcv, timeframe_to_timedelta
 from .venue import normalize_symbol
 
 
@@ -124,7 +124,7 @@ class RegimeBacktester:
                       else exit_policy if isinstance(exit_policy, TradePolicy) else TradePolicy.from_dict(exit_policy))
         if futures is not None and normalize_symbol(symbol) != futures.contract_spec.symbol:
             raise FuturesResearchError("futures_symbol_mismatch", "Funding/specification evidence belongs to a different contract symbol.")
-        execution = execution_timeframe.strip().lower()
+        execution = normalize_timeframe(execution_timeframe)
         raw_normalized = self.engine._normalize_frames(frames)
         normalized = {
             timeframe: (

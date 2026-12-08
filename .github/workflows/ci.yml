@@ -15,7 +15,7 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, windows-latest]
-        python-version: ["3.11", "3.12"]
+        python-version: ["3.11", "3.12", "3.15"]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -37,6 +37,7 @@ jobs:
         run: |
           signal-bot --help
           signal-machine --help
+          signal-machine profiles --profile intraday_30m
           signal-api --help
       - name: Dashboard package-data smoke test
         run: python -c "from importlib.resources import files; assert files('signal_bot').joinpath('web','index.html').is_file()"
@@ -64,6 +65,7 @@ jobs:
           trap 'kill "$signal_server_pid"' EXIT
           node tests/browser_scanner.cjs
           node tests/browser_operations.cjs
+          node tests/browser_profiles.cjs
       - name: Upload UI screenshots
         if: always()
         uses: actions/upload-artifact@v4

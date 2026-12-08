@@ -65,9 +65,9 @@ def prepare_paper_contexts(scanner: Any, tracker: PaperTracker, *, request: Any 
                     context_request = request
                     if is_dataclass(request) and request.execution_timeframe != timeframe:
                         duration = timeframe_to_timedelta(timeframe)
-                        context_request = replace(request, execution_timeframe=timeframe,
+                        context_request = replace(request, execution_timeframe=timeframe, profile_id="custom",
                                                   context_timeframes=tuple(value for value in request.context_timeframes
-                                                                          if timeframe_to_timedelta(value) >= duration))
+                                                                          if timeframe_to_timedelta(value) > duration))
                     contexts = scanner.paper_contexts(tuple(sorted(symbols)), context_request)
                     for symbol in symbols:
                         apply(symbol, contexts.get(symbol))

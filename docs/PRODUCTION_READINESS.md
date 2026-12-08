@@ -2,10 +2,11 @@
 
 ## Release boundary
 
-Version **2.3.0** is a local KuCoin USDT perpetual **signal and research system**.
+Version **2.4.0** is a local KuCoin USDT perpetual **signal and research system**.
 It does not send exchange orders or require private exchange credentials. A tested
 software release, a healthy running deployment and a profitable strategy are
-separate claims. This release adds the operational controls and evidence workflow;
+separate claims. This release adds explicit timeframe profiles, recorded decision
+explanations and controlled profile comparisons to the operational evidence workflow;
 it does not certify a trading edge or promise 100% uptime.
 
 The existing strategy thresholds are unchanged. New quote-mode paper accounts use
@@ -16,29 +17,59 @@ keeps its recorded policy after restart or a later account-policy change.
 
 ## Windows update and first run
 
-Use **Command Prompt**. No PowerShell activation or security-policy change is
-needed. Stop existing scanner/monitor/dashboard processes with Ctrl+C before
-changing the installed environment. Keep the previous code revision and a
-consistent database backup. On v2.3, the `backup --reason preupgrade` command below
-creates that recovery point; when upgrading from v2.2, use Python's SQLite online
-backup first because the old release does not yet have the new command.
+Use **PowerShell 5.1 or later**. No environment activation or security-policy
+change is needed. Stop existing scanner/monitor/dashboard processes with Ctrl+C
+before changing the installed environment. From an existing v2.3 installation:
 
-```bat
-cd /d C:\Trading\Signal\signal
-if exist data\signal_machine.db .venv\Scripts\python.exe -c "import sqlite3,pathlib,datetime; p=pathlib.Path('data')/('pre-v2.3-'+datetime.datetime.now(datetime.timezone.utc).strftime('%Y%m%dT%H%M%S%fZ')+'.sqlite3'); s=sqlite3.connect('file:data/signal_machine.db?mode=ro',uri=True); d=sqlite3.connect(p); s.backup(d); print(d.execute('pragma integrity_check').fetchone()[0],p); d.close(); s.close()"
+```powershell
+Set-Location 'C:\Trading\Signal\signal'
+git rev-parse HEAD
+& '.\.venv\Scripts\python.exe' -m signal_bot.launcher backup --reason preupgrade --verify-replays
+if ($LASTEXITCODE -ne 0) { throw 'Backup verification failed. Stop before updating.' }
 git pull --ff-only
-.venv\Scripts\python.exe -m pip install -e ".[dev]"
-.venv\Scripts\python.exe -m pytest -q
-.venv\Scripts\python.exe -m signal_bot.launcher storage-status
-.venv\Scripts\python.exe -m signal_bot.launcher dashboard
+if ($LASTEXITCODE -ne 0) { throw 'Git update failed. Preserve local changes before continuing.' }
+& '.\.venv\Scripts\python.exe' -m pip install -e '.[dev]'
+if ($LASTEXITCODE -ne 0) { throw 'Installation failed.' }
+& '.\.venv\Scripts\python.exe' -m pytest -q
+if ($LASTEXITCODE -ne 0) { throw 'Tests failed. Do not start the monitor.' }
+& '.\.venv\Scripts\python.exe' -m signal_bot.launcher profiles --profile intraday_15m
+& '.\.venv\Scripts\python.exe' -m signal_bot.launcher storage-status
+& '.\.venv\Scripts\python.exe' -m signal_bot.launcher dashboard
 ```
+
+Keep the printed old revision and the backup/manifest paths. Preserve the old
+environment if changing Python. Code rollback does not require replacing the
+database: stop all workers, return to the recorded revision in a separate clean
+checkout, and verify it against an isolated copy before selecting that deployment.
+Never overwrite the active database with an unverified restore.
+
+If the runtime still reports an unpatched SQLite WAL library, updating this package
+will not fix Python's bundled SQLite. Install a supported Windows Python containing
+the SQLite fix, create a new virtual environment, reinstall and rerun the tests.
+Do not delete the previous environment or database. Python 3.15 is included in this
+release's Windows/Linux CI; inspect the actual SQLite version in `storage-status`.
 
 If Git reports local changes or a diverged branch, preserve those changes and
 resolve them rather than resetting the checkout. Open `http://127.0.0.1:8081` and
-press Ctrl+F5. Confirm v2.3.0 and inspect **Operations**, especially runtime and
+press Ctrl+F5. Confirm v2.4.0 and inspect **Operations**, especially runtime and
 backup warnings. Leave the server bound to its default loopback address unless
 you intentionally configure and secure remote access; `SIGNAL_API_KEY` protects
 the `/v1` API when configured.
+
+The dashboard and `backup` CLI now perform an actual isolated restore, verify its
+integrity and protected records, and remove the temporary drill copy. The receipt
+retains the checked destination and marks `temporary_restore_removed: true`.
+`verify-backup` without `--restore-to` remains a backup-only verification; the UI
+does not count that as an isolated restore. Zero pinned replay checks do not prove
+replay recovery. A backup on the database's physical drive still does not protect
+against that drive failing.
+
+## Profile selection and controlled comparisons
+
+See [Timeframe profiles](TIMEFRAME_PROFILES.md) for all four named profiles, custom
+selections, exact warm-up/holding implications, decision stages and the fixed-calendar
+comparison procedure. Profiles select candle inputs; the baseline thresholds,
+cost assumptions, risk limits and 96-execution-bar holding rule remain unchanged.
 
 ## Managed monitor and priority observations
 
@@ -48,8 +79,8 @@ not start a monitor. Closing the browser tab does not stop a monitor owned by th
 running dashboard process; stopping that process does. The separate CLI is useful
 for long-running monitoring:
 
-```bat
-.venv\Scripts\python.exe -m signal_bot.launcher monitor --auto-universe --max-markets 20 --paper --paper-account baseline-v3 --paper-policy-file examples\paper-policy.json
+```powershell
+& '.\.venv\Scripts\python.exe' -m signal_bot.launcher monitor --auto-universe --max-markets 20 --paper --paper-account baseline-v3 --paper-policy-file examples\paper-policy.json
 ```
 
 The example policy freezes a 2% shared open-risk budget, five-position cap,
@@ -84,11 +115,11 @@ closed inputs reuse cached analyses. A larger universe must be accepted using
 measured latency, coverage and observation gaps, not a nominal supported-coin
 number. Network concurrency remains one until measurements justify a change.
 
-```bat
-.venv\Scripts\python.exe -m signal_bot.launcher monitor-status
-.venv\Scripts\python.exe -m signal_bot.launcher monitor-stop
-.venv\Scripts\python.exe -m signal_bot.launcher metrics --limit 100
-.venv\Scripts\python.exe -m signal_bot.launcher benchmark --auto-universe --max-markets 20 --repetitions 2
+```powershell
+& '.\.venv\Scripts\python.exe' -m signal_bot.launcher monitor-status
+& '.\.venv\Scripts\python.exe' -m signal_bot.launcher monitor-stop
+& '.\.venv\Scripts\python.exe' -m signal_bot.launcher metrics --limit 100
+& '.\.venv\Scripts\python.exe' -m signal_bot.launcher benchmark --auto-universe --max-markets 20 --repetitions 2
 ```
 
 Run the benchmark with the monitor stopped. It freezes the discovered market list
@@ -106,10 +137,10 @@ certify the sustained capacity of your deployment.
 
 Review the task XML, then install using the same monitor arguments:
 
-```bat
-scripts\manage-monitor-task.cmd export --output data\monitor-task.xml -- --auto-universe --max-markets 20 --paper --paper-account baseline-v3
-scripts\manage-monitor-task.cmd install -- --auto-universe --max-markets 20 --paper --paper-account baseline-v3
-scripts\manage-monitor-task.cmd status
+```powershell
+& '.\scripts\manage-monitor-task.cmd' export --output data\monitor-task.xml -- --auto-universe --max-markets 20 --paper --paper-account baseline-v3
+& '.\scripts\manage-monitor-task.cmd' install -- --auto-universe --max-markets 20 --paper --paper-account baseline-v3
+& '.\scripts\manage-monitor-task.cmd' status
 ```
 
 The task uses the current user's interactive logon, least privilege, the project's
@@ -142,10 +173,10 @@ Unresolved gaps reserve risk and block new admissions. Administrative exclusion
 does not manufacture a close or release unknown capital. Funding records are
 explicitly sourced; a few verified payments do not establish complete coverage.
 
-```bat
-.venv\Scripts\python.exe -m signal_bot.launcher paper-status --account baseline-v3
-.venv\Scripts\python.exe -m signal_bot.launcher paper-evaluate --account baseline-v3
-.venv\Scripts\python.exe -m signal_bot.launcher paper-reconcile --account baseline-v3 --file data\reconciliation.json
+```powershell
+& '.\.venv\Scripts\python.exe' -m signal_bot.launcher paper-status --account baseline-v3
+& '.\.venv\Scripts\python.exe' -m signal_bot.launcher paper-evaluate --account baseline-v3
+& '.\.venv\Scripts\python.exe' -m signal_bot.launcher paper-reconcile --account baseline-v3 --file data\reconciliation.json
 ```
 
 A reconciliation file contains `position_id`, `source`, `reason`, and a chronological
@@ -158,8 +189,8 @@ auditable. These are verified model observations, never claims of exchange fills
 Loss-control pauses use observed marked equity, UTC daily reference values and a
 persisted high-water reference. An explicit audited reset is available:
 
-```bat
-.venv\Scripts\python.exe -m signal_bot.launcher paper-resume --account baseline-v3 --reason "Reviewed the experiment and approved a new risk reference"
+```powershell
+& '.\.venv\Scripts\python.exe' -m signal_bot.launcher paper-resume --account baseline-v3 --reason "Reviewed the experiment and approved a new risk reference"
 ```
 
 That reset does not change old outcomes or bypass unresolved exposure. Portfolio
@@ -178,11 +209,11 @@ predeclares equity, risk, window length, simulation count and prior-inspection
 status. Add a `futures_inputs` map from each symbol to its complete evidence JSON
 when available. Do not mark an already inspected period unseen.
 
-```bat
-.venv\Scripts\python.exe -m signal_bot.launcher campaign-freeze --spec examples\research-campaign.json
-.venv\Scripts\python.exe -m signal_bot.launcher campaign-status
-.venv\Scripts\python.exe -m signal_bot.launcher campaign-run REPLACE_WITH_CAMPAIGN_ID
-.venv\Scripts\python.exe -m signal_bot.launcher campaign-status REPLACE_WITH_CAMPAIGN_ID
+```powershell
+& '.\.venv\Scripts\python.exe' -m signal_bot.launcher campaign-freeze --spec examples\research-campaign.json
+& '.\.venv\Scripts\python.exe' -m signal_bot.launcher campaign-status
+& '.\.venv\Scripts\python.exe' -m signal_bot.launcher campaign-run REPLACE_WITH_CAMPAIGN_ID
+& '.\.venv\Scripts\python.exe' -m signal_bot.launcher campaign-status REPLACE_WITH_CAMPAIGN_ID
 ```
 
 Freezing verifies raw data before normalizing it: conflicting duplicates, gaps,
@@ -218,9 +249,9 @@ actual shared-budget admission evidence.
 
 ## Funding evidence collection
 
-```bat
-.venv\Scripts\python.exe -m signal_bot.launcher collect-funding --symbol BTC/USDT:USDT --start 2026-11-01T00:00:00Z --end 2026-12-01T00:00:00Z --output data\btc-funding-rates-nov2026.json
-.venv\Scripts\python.exe -m signal_bot.launcher reconcile-funding --file data\funding-reconciliation.json --output data\btc-futures-inputs.json
+```powershell
+& '.\.venv\Scripts\python.exe' -m signal_bot.launcher collect-funding --symbol BTC/USDT:USDT --start 2026-11-01T00:00:00Z --end 2026-12-01T00:00:00Z --output data\btc-funding-rates-nov2026.json
+& '.\.venv\Scripts\python.exe' -m signal_bot.launcher reconcile-funding --file data\funding-reconciliation.json --output data\btc-futures-inputs.json
 ```
 
 The collector uses public KuCoin Futures rate history through the shared bounded
@@ -264,8 +295,8 @@ gates may correctly fail even when the software pipeline passes.
 The monitor retains at most one operational sample per UTC minute for 90 days.
 Use **Operations → Assess recorded run** or the CLI to inspect actual evidence:
 
-```bat
-.venv\Scripts\python.exe -m signal_bot.launcher monitor-readiness --minimum-days 7 --minimum-markets 20
+```powershell
+& '.\.venv\Scripts\python.exe' -m signal_bot.launcher monitor-readiness --minimum-days 7 --minimum-markets 20
 ```
 
 The assessor groups the recorded workload/configuration, counts healthy sampled

@@ -30,6 +30,7 @@ from .validation import (
     REQUIRED_COLUMNS,
     DataValidationError,
     ensure_unique_timeframes,
+    normalize_timeframe,
     prepare_ohlcv,
     timeframe_to_timedelta,
     validate_live_window,
@@ -280,10 +281,10 @@ class ResearchService:
             normalized, _ = _prepare_research_frames(frames, minimum_bars=self.config.minimum_bars)
         else:
             normalized = {
-                timeframe.strip().lower(): prepare_ohlcv(frame)
-                for timeframe, frame in frames.items()
+                timeframe: prepare_ohlcv(frame)
+                for timeframe, frame in RegimeSignalEngine._normalize_frames(frames).items()
             }
-        execution = execution_timeframe.strip().lower()
+        execution = normalize_timeframe(execution_timeframe)
         execution_frame = normalized[execution]
         windows: list[dict[str, Any]] = []
         index = 0
@@ -902,7 +903,9 @@ class _ResearchEngine(RegimeSignalEngine):
             raise ValueError("evaluation_start must be a valid timestamp.")
 
     def analyze_prepared(self, **kwargs):
-        execution = kwargs["execution_timeframe"].strip().lower()
+        execution = normalize_timeframe(kwargs["execution_timeframe"])
+        kwargs["execution_timeframe"] = execution
+        kwargs["feature_frames"] = self._normalize_frames(kwargs["feature_frames"])
         latest = kwargs["feature_frames"][execution].iloc[-1]["timestamp"]
         if self.evaluation_start is not None and latest < self.evaluation_start:
             return self._safe_no_trade(
@@ -985,7 +988,7 @@ def _prepare_research_frames(
     normalized: dict[str, pd.DataFrame] = {}
     details: dict[str, Any] = {}
     for raw_timeframe, raw in frames.items():
-        timeframe = raw_timeframe.strip().lower()
+        timeframe = normalize_timeframe(raw_timeframe)
         # prepare_ohlcv supplies standard type/schema/value validation, but it
         # keeps the last duplicate. Inspect canonical duplicate values first
         # so conflicting historical observations cannot disappear silently.
@@ -1047,10 +1050,10 @@ def _chronological_windows(
     if train_fraction + validation_fraction >= 1:
         raise ValueError("train and validation fractions must sum to less than 1.")
     normalized = {
-        timeframe.strip().lower(): prepare_ohlcv(frame)
-        for timeframe, frame in frames.items()
+        timeframe: prepare_ohlcv(frame)
+        for timeframe, frame in RegimeSignalEngine._normalize_frames(frames).items()
     }
-    execution = execution_timeframe.strip().lower()
+    execution = normalize_timeframe(execution_timeframe)
     if execution not in normalized:
         raise ValueError("Execution timeframe is missing from frames.")
     execution_frame = normalized[execution]

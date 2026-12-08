@@ -20,9 +20,11 @@ from .models import (
     SignalAction,
     TimeframeState,
 )
+from .profiles import timeframe_weights
 from .validation import (
     DataValidationError,
     ensure_unique_timeframes,
+    normalize_timeframe,
     prepare_ohlcv,
     timeframe_to_timedelta,
 )
@@ -209,7 +211,8 @@ class RegimeSignalEngine:
         maximum_notional_multiple: float | None = None,
         inherited_warnings: tuple[str, ...] = (),
     ) -> MarketSignal:
-        execution = execution_timeframe.strip().lower()
+        feature_frames = self._normalize_frames(feature_frames)
+        execution = normalize_timeframe(execution_timeframe)
         self._validate_timeframe_hierarchy(
             tuple(feature_frames), execution
         )
@@ -224,7 +227,7 @@ class RegimeSignalEngine:
         warnings = list(inherited_warnings)
         incomplete_timeframes: list[str] = []
         for timeframe, frame in feature_frames.items():
-            timeframe = timeframe.strip().lower()
+            timeframe = normalize_timeframe(timeframe)
             missing = _REQUIRED_FEATURES.difference(frame.columns)
             if missing:
                 raise ValueError(
@@ -548,8 +551,7 @@ class RegimeSignalEngine:
             )
         normalized: dict[str, pd.DataFrame] = {}
         for raw_timeframe, frame in frames.items():
-            timeframe = str(raw_timeframe).strip().lower()
-            timeframe_to_timedelta(timeframe)
+            timeframe = normalize_timeframe(raw_timeframe)
             if timeframe in normalized:
                 raise DataValidationError(
                     "Duplicate timeframe after normalization: "
@@ -564,12 +566,12 @@ class RegimeSignalEngine:
         timeframes: tuple[str, ...],
         execution_timeframe: str,
     ) -> None:
-        execution = execution_timeframe.strip().lower()
+        execution = normalize_timeframe(execution_timeframe)
         execution_delta = timeframe_to_timedelta(execution)
         invalid = sorted(
             timeframe
             for timeframe in timeframes
-            if timeframe.strip().lower() != execution
+            if normalize_timeframe(timeframe) != execution
             and timeframe_to_timedelta(timeframe) <= execution_delta
         )
         if invalid:
@@ -584,7 +586,7 @@ class RegimeSignalEngine:
         requested: str | None,
     ) -> str:
         if requested:
-            value = requested.strip().lower()
+            value = normalize_timeframe(requested)
             if value not in frames:
                 raise ValueError(
                     f"Execution timeframe {value!r} is not present "
@@ -813,12 +815,7 @@ class RegimeSignalEngine:
         self,
         timeframes: list[str],
     ) -> dict[str, float]:
-        raw = np.arange(1, len(timeframes) + 1, dtype=float)
-        raw /= raw.sum()
-        return {
-            timeframe: float(weight)
-            for timeframe, weight in zip(timeframes, raw, strict=False)
-        }
+        return timeframe_weights(timeframes)
 
     @staticmethod
     def _consensus(
