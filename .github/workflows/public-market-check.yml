@@ -28,7 +28,7 @@ jobs:
         run: python scripts/check_capacity_public.py
       - name: Preserve capacity diagnostics before historical research
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: public-capacity-observations
           path: |
@@ -41,7 +41,7 @@ jobs:
         run: python scripts/check_production_public.py
       - name: Preserve public-data observations
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: public-scaling-evidence
           path: |
