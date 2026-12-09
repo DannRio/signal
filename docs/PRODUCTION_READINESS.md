@@ -2,12 +2,13 @@
 
 ## Release boundary
 
-Version **2.4.0** is a local KuCoin USDT perpetual **signal and research system**.
+Version **2.4.1** is a local KuCoin USDT perpetual **signal and research system**.
 It does not send exchange orders or require private exchange credentials. A tested
 software release, a healthy running deployment and a profitable strategy are
-separate claims. This release adds explicit timeframe profiles, recorded decision
-explanations and controlled profile comparisons to the operational evidence workflow;
-it does not certify a trading edge or promise 100% uptime.
+separate claims. Version 2.4 introduced explicit timeframe profiles, recorded decision
+explanations and controlled profile comparisons. The 2.4.1 maintenance release adds
+cooperative research lease renewal and preserves original research failures during
+cleanup; it does not certify a trading edge or promise 100% uptime.
 
 The existing strategy thresholds are unchanged. New quote-mode paper accounts use
 `scale_out_v1`, the shared exit policy used by the backtester: configured TP1/TP2
@@ -19,22 +20,30 @@ keeps its recorded policy after restart or a later account-policy change.
 
 Use **PowerShell 5.1 or later**. No environment activation or security-policy
 change is needed. Stop existing scanner/monitor/dashboard processes with Ctrl+C
-before changing the installed environment. From an existing v2.3 installation:
+before changing the installed environment. From an existing v2.3 or v2.4 installation:
 
 ```powershell
-Set-Location 'C:\Trading\Signal\signal'
-git rev-parse HEAD
-& '.\.venv\Scripts\python.exe' -m signal_bot.launcher backup --reason preupgrade --verify-replays
-if ($LASTEXITCODE -ne 0) { throw 'Backup verification failed. Stop before updating.' }
-git pull --ff-only
-if ($LASTEXITCODE -ne 0) { throw 'Git update failed. Preserve local changes before continuing.' }
-& '.\.venv\Scripts\python.exe' -m pip install -e '.[dev]'
-if ($LASTEXITCODE -ne 0) { throw 'Installation failed.' }
-& '.\.venv\Scripts\python.exe' -m pytest -q
-if ($LASTEXITCODE -ne 0) { throw 'Tests failed. Do not start the monitor.' }
-& '.\.venv\Scripts\python.exe' -m signal_bot.launcher profiles --profile intraday_15m
-& '.\.venv\Scripts\python.exe' -m signal_bot.launcher storage-status
-& '.\.venv\Scripts\python.exe' -m signal_bot.launcher dashboard
+& {
+    $ErrorActionPreference = 'Stop'
+    Set-Location 'C:\Trading\Signal\signal'
+    $signalBranch = git branch --show-current
+    if ($LASTEXITCODE -ne 0 -or $signalBranch -ne 'main') { throw 'Expected the main branch. Preserve your current checkout before updating.' }
+    git rev-parse HEAD
+    if ($LASTEXITCODE -ne 0) { throw 'Cannot read the current Git revision.' }
+    & '.\.venv\Scripts\python.exe' -m signal_bot.launcher backup --reason preupgrade --verify-replays
+    if ($LASTEXITCODE -ne 0) { throw 'Backup verification failed. Stop before updating.' }
+    git pull --ff-only origin main
+    if ($LASTEXITCODE -ne 0) { throw 'Git update failed. Preserve local changes before continuing.' }
+    & '.\.venv\Scripts\python.exe' -m pip install -e '.[dev]'
+    if ($LASTEXITCODE -ne 0) { throw 'Installation failed.' }
+    & '.\.venv\Scripts\python.exe' -m pytest -q
+    if ($LASTEXITCODE -ne 0) { throw 'Tests failed. Do not start the monitor.' }
+    & '.\.venv\Scripts\python.exe' -m signal_bot.launcher profiles --profile intraday_15m
+    if ($LASTEXITCODE -ne 0) { throw 'Profile inspection failed.' }
+    & '.\.venv\Scripts\python.exe' -m signal_bot.launcher storage-status
+    if ($LASTEXITCODE -ne 0) { throw 'Storage inspection failed.' }
+    & '.\.venv\Scripts\python.exe' -m signal_bot.launcher dashboard
+}
 ```
 
 Keep the printed old revision and the backup/manifest paths. Preserve the old
@@ -51,7 +60,7 @@ release's Windows/Linux CI; inspect the actual SQLite version in `storage-status
 
 If Git reports local changes or a diverged branch, preserve those changes and
 resolve them rather than resetting the checkout. Open `http://127.0.0.1:8081` and
-press Ctrl+F5. Confirm v2.4.0 and inspect **Operations**, especially runtime and
+press Ctrl+F5. Confirm v2.4.1 and inspect **Operations**, especially runtime and
 backup warnings. Leave the server bound to its default loopback address unless
 you intentionally configure and secure remote access; `SIGNAL_API_KEY` protects
 the `/v1` API when configured.
@@ -63,6 +72,36 @@ retains the checked destination and marks `temporary_restore_removed: true`.
 does not count that as an isolated restore. Zero pinned replay checks do not prove
 replay recovery. A backup on the database's physical drive still does not protect
 against that drive failing.
+
+### Research test reports an expired lease
+
+If `test_real_frozen_evaluation_remains_insufficient_for_flat_data` failed with
+`Monitor lease expired or was replaced; this worker is fenced out.`, keep the
+monitor stopped and install this maintenance release using the update procedure
+above. The test uses its own temporary database, so that failure alone does not
+indicate damage to your saved trading database. Dependency deprecation warnings
+are separate from the failing assertion.
+
+Research retains a 60-second ownership lease. A background heartbeat and throttled
+checkpoints within backtests, rolling windows, cost stress and bootstrap calculations
+renew the same ownership. Expired or replaced workers still cannot renew or publish.
+Lease timestamps are sampled after obtaining the database write lock; time spent
+waiting for a lock cannot be used to revive an expired owner. Cleanup no longer
+replaces an original calculation error with a secondary ownership error.
+
+For a focused diagnostic, run the original endpoint test and the controlled-time
+ownership regressions before the complete suite:
+
+```powershell
+& '.\.venv\Scripts\python.exe' -m pytest -q tests/test_research_ownership.py tests/test_production_endpoints.py --tb=long
+if ($LASTEXITCODE -ne 0) { throw 'Research ownership tests failed. Keep the monitor stopped.' }
+```
+
+These checks model a delayed background heartbeat and lock waits without relying
+on long sleeps. They do not establish why a particular Windows process first lost
+ownership. If a machine sleeps, the clock advances, or database work prevents both
+renewal paths for the entire lease, the worker must still stop. Preserve the full
+failure output for diagnosis rather than bypassing the ownership check.
 
 ## Profile selection and controlled comparisons
 

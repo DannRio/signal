@@ -33,6 +33,7 @@ from .models import (
     SetupType,
     SignalAction,
 )
+from .research_runtime import research_checkpoint
 from .trade_policy import (
     TradePolicy,
     TradeState,
@@ -115,6 +116,7 @@ class RegimeBacktester:
         futures_inputs: FuturesResearchInputs | Mapping | None = None,
         exit_policy: TradePolicy | Mapping | None = None,
     ) -> BacktestResult:
+        research_checkpoint()
         if starting_equity <= 0 or not math.isfinite(starting_equity):
             raise ValueError(
                 "starting_equity must be positive and finite."
@@ -163,6 +165,7 @@ class RegimeBacktester:
             normalized,
             execution_timeframe=execution,
         )
+        research_checkpoint()
         execution_frame = feature_frames[execution].reset_index(
             drop=True
         )
@@ -208,6 +211,7 @@ class RegimeBacktester:
         unfilled_entry_attempts = 0
 
         for index, row in execution_frame.iterrows():
+            research_checkpoint()
             timestamp = row["timestamp"].to_pydatetime()
             bar_close = (row["timestamp"] + execution_delta).to_pydatetime()
             if position is not None and timestamp in funding_events:

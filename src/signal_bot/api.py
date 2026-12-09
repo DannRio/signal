@@ -128,7 +128,7 @@ def create_app(
 
     app = FastAPI(
         title="KuCoin Futures Signal Machine",
-        version="2.4.0",
+        version="2.4.1",
         lifespan=lifespan,
         description=(
             "KuCoin USDT-perpetual, signal-only market-regime analysis, "
@@ -201,7 +201,7 @@ def create_app(
             "storage_warnings": storage_health["warnings"],
             "maintenance": worker_health,
             "engine": "signal_bot",
-            "version": "2.4.0",
+            "version": "2.4.1",
             "minimum_bars": engine.config.minimum_bars,
             "database": active_store.path,
             "api_key_required": bool(configured_api_key),

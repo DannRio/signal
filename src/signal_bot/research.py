@@ -26,6 +26,7 @@ from .models import (
     SignalAction,
     to_dict,
 )
+from .research_runtime import research_checkpoint
 from .validation import (
     REQUIRED_COLUMNS,
     DataValidationError,
@@ -110,6 +111,7 @@ class ResearchService:
         evaluation_start: pd.Timestamp | None = None,
         futures_inputs: FuturesResearchInputs | Mapping[str, Any] | None = None,
     ) -> BacktestResult:
+        research_checkpoint()
         engine = _ResearchEngine(
             config or self.config,
             allow_short=allow_short,
@@ -124,6 +126,7 @@ class ResearchService:
             maximum_notional_multiple=maximum_notional_multiple,
             futures_inputs=futures_inputs,
         )
+        research_checkpoint()
         if evaluation_start is not None:
             result = replace(
                 result,
@@ -234,6 +237,7 @@ class ResearchService:
         outputs: dict[str, Any] = {}
         results: dict[str, BacktestResult] = {}
         for window in windows:
+            research_checkpoint()
             result = self.backtest(
                 frames=window.frames,
                 evaluation_start=window.start,
@@ -289,6 +293,7 @@ class ResearchService:
         windows: list[dict[str, Any]] = []
         index = 0
         while index + window_bars <= len(execution_frame):
+            research_checkpoint()
             end_index = index + window_bars
             start_time = execution_frame.iloc[index]["timestamp"]
             if end_index < len(execution_frame):
@@ -368,6 +373,7 @@ class ResearchService:
             raise ValueError("Cost multipliers must be positive and finite.")
         outputs: list[dict[str, Any]] = []
         for multiplier in sorted(set(multipliers)):
+            research_checkpoint()
             stressed_risk = replace(
                 self.config.risk,
                 fee_bps=self.config.risk.fee_bps * multiplier,
@@ -446,11 +452,14 @@ class ResearchService:
         ending_values = np.empty(simulations, dtype=float)
         drawdowns = np.empty(simulations, dtype=float)
         for index in range(simulations):
+            research_checkpoint()
             sequence = rng.choice(r_values, size=len(r_values), replace=True)
             value = equity
             peak = equity
             maximum_drawdown = 0.0
-            for trade_r in sequence:
+            for trade_index, trade_r in enumerate(sequence):
+                if trade_index % 256 == 0:
+                    research_checkpoint()
                 value *= max(0.0, 1.0 + float(trade_r) * risk)
                 if not math.isfinite(value):
                     raise ValueError("Monte Carlo produced non-finite equity; inspect trade R multiples.")
