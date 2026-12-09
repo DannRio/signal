@@ -17,6 +17,8 @@ from typing import Any
 
 import numpy as np
 
+from .research_runtime import research_checkpoint
+
 MAX_OUTCOME_UNITS = 100_000
 MAX_CALENDAR_DAYS = 36_600
 MAX_BOOTSTRAP_ELEMENTS = 100_000_000
@@ -116,6 +118,7 @@ def block_expectancy(
         )
     rows = []
     for block_length in block_lengths:
+        research_checkpoint()
         available = n >= block_length and total > 0
         disjoint = n // block_length
         # Empty calendar days preserve spacing but contain no independent
@@ -142,6 +145,7 @@ def block_expectancy(
             # Bound temporary allocation even for long histories.
             batch = max(1, min(64, 100000 // n))
             for offset in range(0, simulations, batch):
+                research_checkpoint()
                 size = min(batch, simulations - offset)
                 starts = rng.integers(0, n, size=(size, blocks_per_sample, 1))
                 indices = ((starts + np.arange(block_length)) % n).reshape(size, -1)[

@@ -14,7 +14,6 @@ import os
 import platform
 import shutil
 import sys
-import threading
 from contextlib import contextmanager
 from dataclasses import asdict
 from datetime import UTC, datetime
@@ -27,7 +26,7 @@ import pandas as pd
 
 from .config import RegimeBotConfig
 from .futures_research import parse_futures_inputs
-from .monitoring import MonitorLease
+from .monitoring import MonitorLease, MonitorLeaseLost
 from .profile_research import (
     MAX_COMPARISON_STUDIES,
     PROFILE_COMPARISON_MODE,
@@ -38,6 +37,7 @@ from .profile_research import (
 )
 from .replay import canonical_json, frame_records
 from .research import ResearchService, ValidationThresholds, _prepare_research_frames
+from .research_runtime import ResearchOwnership, research_context
 from .storage import SignalStore
 from .validation import ensure_unique_timeframes, normalize_timeframe, prepare_ohlcv
 from .venue import DEFAULT_EXCHANGE_ID, DEFAULT_MARKET_TYPE, normalize_symbol
@@ -334,88 +334,85 @@ class ResearchCampaigns:
         if identity["python"] != manifest["code"]["python"]:
             raise ValueError("Python changed since freezing; reproduce the recorded interpreter version.")
         lease = MonitorLease(self.store, "research:" + campaign_id, lease_seconds=60)
-        lease.acquire()
-        stopped = threading.Event()
-        lost = threading.Event()
-
-        def renew() -> None:
-            while not stopped.wait(10):
+        with ResearchOwnership(lease) as ownership:
+            try:
+                with research_context(ownership.checkpoint):
+                    return self._run_owned(record, manifest, ownership)
+            except BaseException as exc:
                 try:
-                    lease.renew()
-                except Exception:
-                    lost.set()
-                    return
+                    with _transaction(self.store) as connection:
+                        # An expired or replaced worker must not overwrite the
+                        # new owner's campaign state, even while reporting error.
+                        lease._assert_connection(connection)
+                        connection.execute("UPDATE research_campaigns SET status='failed',updated_at=?,error=? WHERE campaign_id=? AND status='running'",
+                                           (datetime.now(UTC).isoformat(), str(exc)[:2000], campaign_id))
+                except MonitorLeaseLost:
+                    pass
+                except Exception as cleanup_error:
+                    exc.add_note(f"Recording the research failure also failed: {cleanup_error}")
+                raise
 
-        heartbeat = threading.Thread(target=renew, name="research-lease", daemon=True)
-        heartbeat.start()
-        try:
-            with _transaction(self.store) as connection:
-                # A surviving active worker keeps its lease. After process death,
-                # the expired lease permits a complete deterministic retry.
-                lease._assert_connection(connection)
-                changed = connection.execute("UPDATE research_campaigns SET status='running',updated_at=?,error=NULL WHERE campaign_id=? AND status IN ('frozen','failed','running')",
-                                             (datetime.now(UTC).isoformat(), campaign_id)).rowcount
-            if changed != 1:
-                raise ValueError("Campaign was completed by another worker; reload the recorded result.")
-            research = ResearchService(RegimeBotConfig.from_dict(manifest["strategy"]),
-                                       thresholds=ValidationThresholds(**manifest["thresholds"]))
-            results = {}
+    def _run_owned(self, record: dict[str, Any], manifest: dict[str, Any],
+                   ownership: ResearchOwnership) -> dict[str, Any]:
+        campaign_id = record["campaign_id"]
+        lease = ownership.lease
+        with _transaction(self.store) as connection:
+            # A surviving active worker keeps its lease. After process death,
+            # the expired lease permits a complete deterministic retry.
+            lease._assert_connection(connection)
+            changed = connection.execute("UPDATE research_campaigns SET status='running',updated_at=?,error=NULL WHERE campaign_id=? AND status IN ('frozen','failed','running')",
+                                         (datetime.now(UTC).isoformat(), campaign_id)).rowcount
+        if changed != 1:
+            raise ValueError("Campaign was completed by another worker; reload the recorded result.")
+        research = ResearchService(RegimeBotConfig.from_dict(manifest["strategy"]),
+                                   thresholds=ValidationThresholds(**manifest["thresholds"]))
+        results = {}
 
-            def assert_owned() -> None:
-                lease.assert_current()
-                if lost.is_set():
-                    raise RuntimeError("Research ownership could not be renewed; publication stopped.")
+        assert_owned = ownership.assert_current
 
-            for symbol, asset in manifest["assets"].items():
-                assert_owned()
-                with gzip.GzipFile(fileobj=io.BytesIO(self._file(record, asset["file"])), mode="rb") as handle:
-                    raw = handle.read(MAX_INPUT_BYTES + 1)
-                if len(raw) != asset["bytes"] or len(raw) > MAX_INPUT_BYTES or _hash(raw) != asset["sha256"]:
-                    raise ValueError(f"Frozen dataset integrity check failed for {symbol}.")
-                inputs = json.loads(raw)
-                frames = {key: prepare_ohlcv(pd.DataFrame(value)) for key, value in inputs["frames"].items()}
-                if manifest.get("mode") == PROFILE_COMPARISON_MODE:
-                    results[symbol] = compare_asset(
-                        symbol=symbol, frames=frames, futures_inputs=inputs["futures_inputs"],
-                        manifest=manifest, research=research, assert_owned=assert_owned,
-                    )
-                    continue
-                options = {**manifest["options"], "symbol": symbol, "frames": frames, "futures_inputs": inputs["futures_inputs"]}
-                validation = research.full_validation(**options, monte_carlo_simulations=manifest["monte_carlo_simulations"])
-                rolling = research.walk_forward(**options, window_bars=manifest["rolling"]["window_bars"],
-                                                 step_bars=manifest["rolling"]["step_bars"])
-                results[symbol] = {"validation": validation, "rolling": rolling}
+        for symbol, asset in manifest["assets"].items():
             assert_owned()
-            result = {"campaign_id": campaign_id, "manifest_sha256": record["manifest_sha256"],
-                      "completed_at": datetime.now(UTC).isoformat(), "assets": results,
-                      "scope": "separate_fixed_watchlist_asset_studies", "shared_portfolio_simulated": False,
-                      "live_ready": False, "prior_inspection": manifest["prior_inspection"],
-                      "point_in_time_universe_verified": False,
-                      "limitations": ["Current or manually selected markets do not establish a historical point-in-time universe.",
-                                      "Each market is evaluated with its own capital; returns must not be summed as a portfolio.",
-                                      "Frozen inputs cannot prove that a period was unseen or prevent selection across prior trials.",
-                                      "Funding and contract-rule coverage remain conditional on supplied evidence."]}
+            with gzip.GzipFile(fileobj=io.BytesIO(self._file(record, asset["file"])), mode="rb") as handle:
+                raw = handle.read(MAX_INPUT_BYTES + 1)
+            if len(raw) != asset["bytes"] or len(raw) > MAX_INPUT_BYTES or _hash(raw) != asset["sha256"]:
+                raise ValueError(f"Frozen dataset integrity check failed for {symbol}.")
+            inputs = json.loads(raw)
+            frames = {key: prepare_ohlcv(pd.DataFrame(value)) for key, value in inputs["frames"].items()}
             if manifest.get("mode") == PROFILE_COMPARISON_MODE:
-                result = {
-                    "campaign_id": campaign_id, "manifest_sha256": record["manifest_sha256"],
-                    "completed_at": datetime.now(UTC).isoformat(), **comparison_report(manifest, results),
-                }
-            encoded = canonical_json(result).encode()
-            with _transaction(self.store) as connection:
-                lease._assert_connection(connection)
-                _write(Path(record["directory"], "result.json"), encoded)
-                connection.execute("INSERT INTO research_campaign_files VALUES (?,?,?,?) ON CONFLICT(campaign_id,file_name) DO UPDATE SET sha256=excluded.sha256,payload=excluded.payload",
-                                   (campaign_id, "result.json", _hash(encoded), encoded))
-                connection.execute("UPDATE research_campaigns SET status='completed',updated_at=?,result_sha256=?,error=NULL WHERE campaign_id=? AND status='running'",
-                                   (datetime.now(UTC).isoformat(), _hash(encoded), campaign_id))
-            return result
-        except BaseException as exc:
-            with _transaction(self.store) as connection:
-                lease._assert_connection(connection)
-                connection.execute("UPDATE research_campaigns SET status='failed',updated_at=?,error=? WHERE campaign_id=? AND status='running'",
-                                   (datetime.now(UTC).isoformat(), str(exc)[:2000], campaign_id))
-            raise
-        finally:
-            stopped.set()
-            heartbeat.join(timeout=5)
-            lease.release()
+                results[symbol] = compare_asset(
+                    symbol=symbol, frames=frames, futures_inputs=inputs["futures_inputs"],
+                    manifest=manifest, research=research, assert_owned=assert_owned,
+                )
+                continue
+            options = {**manifest["options"], "symbol": symbol, "frames": frames, "futures_inputs": inputs["futures_inputs"]}
+            validation = research.full_validation(**options, monte_carlo_simulations=manifest["monte_carlo_simulations"])
+            assert_owned()
+            rolling = research.walk_forward(**options, window_bars=manifest["rolling"]["window_bars"],
+                                             step_bars=manifest["rolling"]["step_bars"])
+            results[symbol] = {"validation": validation, "rolling": rolling}
+        assert_owned()
+        result = {"campaign_id": campaign_id, "manifest_sha256": record["manifest_sha256"],
+                  "completed_at": datetime.now(UTC).isoformat(), "assets": results,
+                  "scope": "separate_fixed_watchlist_asset_studies", "shared_portfolio_simulated": False,
+                  "live_ready": False, "prior_inspection": manifest["prior_inspection"],
+                  "point_in_time_universe_verified": False,
+                  "limitations": ["Current or manually selected markets do not establish a historical point-in-time universe.",
+                                  "Each market is evaluated with its own capital; returns must not be summed as a portfolio.",
+                                  "Frozen inputs cannot prove that a period was unseen or prevent selection across prior trials.",
+                                  "Funding and contract-rule coverage remain conditional on supplied evidence."]}
+        if manifest.get("mode") == PROFILE_COMPARISON_MODE:
+            result = {
+                "campaign_id": campaign_id, "manifest_sha256": record["manifest_sha256"],
+                "completed_at": datetime.now(UTC).isoformat(), **comparison_report(manifest, results),
+            }
+        encoded = canonical_json(result).encode()
+        assert_owned()
+        with _transaction(self.store) as connection:
+            lease._assert_connection(connection)
+            _write(Path(record["directory"], "result.json"), encoded)
+            lease._assert_connection(connection)
+            connection.execute("INSERT INTO research_campaign_files VALUES (?,?,?,?) ON CONFLICT(campaign_id,file_name) DO UPDATE SET sha256=excluded.sha256,payload=excluded.payload",
+                               (campaign_id, "result.json", _hash(encoded), encoded))
+            connection.execute("UPDATE research_campaigns SET status='completed',updated_at=?,result_sha256=?,error=NULL WHERE campaign_id=? AND status='running'",
+                               (datetime.now(UTC).isoformat(), _hash(encoded), campaign_id))
+        return result

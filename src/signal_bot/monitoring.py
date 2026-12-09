@@ -220,10 +220,12 @@ class MonitorLease:
         return _utc(self.now_factory())
 
     def acquire(self) -> int:
-        now = self._now()
         with self.store._connection() as connection:
             connection.execute("BEGIN IMMEDIATE")
             try:
+                # Waiting for either the store lock or SQLite's write lock must
+                # not consume the new lease before it has even been acquired.
+                now = self._now()
                 row = connection.execute("SELECT * FROM monitor_leases WHERE resource=?", (self.resource,)).fetchone()
                 if row is not None and _parse(row["expires_at"]) > now:
                     raise MonitorAlreadyRunning("A live monitor already owns this venue in this database.")
@@ -249,13 +251,22 @@ class MonitorLease:
             self._assert_connection(connection)
 
     def renew(self) -> None:
-        now = self._now()
         with self.store._connection() as connection:
-            changed = connection.execute("""UPDATE monitor_leases SET expires_at=?,updated_at=?
-                WHERE resource=? AND owner=? AND fence=? AND expires_at > ?""",
-                ((now + timedelta(seconds=self.lease_seconds)).isoformat(), now.isoformat(), self.resource, self.owner, self.fence, now.isoformat())).rowcount
-        if changed != 1:
-            raise MonitorLeaseLost("Cannot renew an expired or superseded monitoring lease.")
+            connection.execute("BEGIN IMMEDIATE")
+            try:
+                # Check expiry only after obtaining the write lock. A timestamp
+                # captured before a long wait could otherwise revive expiry.
+                now = self._now()
+                changed = connection.execute("""UPDATE monitor_leases SET expires_at=?,updated_at=?
+                    WHERE resource=? AND owner=? AND fence=? AND expires_at > ?""",
+                    ((now + timedelta(seconds=self.lease_seconds)).isoformat(), now.isoformat(), self.resource, self.owner, self.fence, now.isoformat())).rowcount
+                if changed != 1:
+                    raise MonitorLeaseLost("Cannot renew an expired or superseded monitoring lease.")
+                connection.execute("COMMIT")
+            except BaseException:
+                if connection.in_transaction:
+                    connection.execute("ROLLBACK")
+                raise
 
     def release(self) -> None:
         now = self._now().isoformat()
